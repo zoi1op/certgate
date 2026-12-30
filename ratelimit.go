@@ -1,11 +1,27 @@
 package certgate
 
 import (
+	"context"
 	"sync"
 	"time"
 )
 
-// rateLimiter is a fixed-window counter keyed by client IP.
+// DistributedRateLimiter считает попытки входа сразу на всех узлах.
+type DistributedRateLimiter interface {
+	Allow(ctx context.Context, ip string, limit int, window time.Duration) (bool, error)
+}
+
+func (a *Authenticator) allowLogin(ctx context.Context, ip string) (bool, error) {
+	if a.cfg.RateLimit < 0 {
+		return true, nil
+	}
+	if a.cfg.RateLimiter != nil {
+		return a.cfg.RateLimiter.Allow(ctx, ip, a.cfg.RateLimit, a.cfg.RateLimitWindow)
+	}
+	return a.limiter.allow(ip), nil
+}
+
+// Локальный счётчик по IP.
 type rateLimiter struct {
 	limit  int
 	window time.Duration
@@ -36,7 +52,7 @@ func newRateLimiter(limit int, window time.Duration, now func() time.Time) *rate
 }
 
 // allow records one attempt for key and reports whether it is within the limit.
-// A negative limit disables rate limiting.
+// Отрицательный лимит отключает проверку.
 func (l *rateLimiter) allow(key string) bool {
 	if l == nil || l.limit < 0 {
 		return true
@@ -53,7 +69,7 @@ func (l *rateLimiter) allow(key string) bool {
 	if l.entries == nil {
 		l.entries = make(map[string]*limitEntry)
 	}
-	// Keep the map bounded; stale entries are dropped opportunistically.
+	// При заполнении сначала убираем старые записи.
 	if len(l.entries) >= maxRateLimitEntries {
 		for k, e := range l.entries {
 			if !now.Before(e.reset) {

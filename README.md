@@ -4,14 +4,149 @@
 
 Client-certificate (mTLS) login for Gin - built for JaCarta tokens.
 
-[English](README.md) | [Русский](README.ru.md)
+[English](README.md) | [Russian](README.ru.md)
 
 [![ci](https://github.com/zoi1op/certgate/actions/workflows/ci.yml/badge.svg)](https://github.com/zoi1op/certgate/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/zoi1op/certgate.svg)](https://pkg.go.dev/github.com/zoi1op/certgate)
 [![Go Report Card](https://goreportcard.com/badge/github.com/zoi1op/certgate)](https://goreportcard.com/report/github.com/zoi1op/certgate)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-It checks the certificate chain against your CA bundle, pins the leaf certificate by SHA-256, and issues a stateless HMAC-signed session cookie. No database, no sessions to store.
+Certgate checks the certificate chain against your CA bundle, checks access by SHA-256 fingerprint and issues an HMAC-signed session cookie. By default it needs no database.
+
+### Access, identity and session management
+
+Enable the parts you need before calling `certgate.New`. In this example `directory` is your application's existing employee directory.
+
+```go
+cfg.Access = certgate.AccessFunc(func(ctx context.Context, cert certgate.CertificateInfo) (bool, error) {
+    return directory.Allowed(ctx, cert.Fingerprint)
+})
+cfg.Identity = certgate.IdentityFunc(func(ctx context.Context, cert certgate.CertificateInfo) (certgate.Identity, error) {
+    return directory.Resolve(ctx, cert.Fingerprint)
+})
+cfg.Sessions = certgate.NewMemorySessions()
+auth, err := certgate.New(cfg)
+if err != nil {
+    return err
+}
+auth.RegisterRoutes(router)
+router.GET("/me", auth.RequireAPI(), func(c *gin.Context) {
+    user, ok := certgate.IdentityFrom(c)
+    if !ok {
+        c.AbortWithStatus(http.StatusForbidden)
+        return
+    }
+    c.JSON(http.StatusOK, user)
+})
+```
+
+- **AccessProvider** checks the fingerprint at login and on each authenticated request. Configure `Allowed`, `Access` or both. When both are set, both must allow the certificate. Without static pins, the built-in verifier requires a verified chain and disables the GOST pin fallback.
+- **IdentityProvider** returns an employee with a stable, nonempty ID (up to 256 bytes). Only the ID goes into the cookie. The current profile is available through `IdentityFrom(c)` in `SuccessHandler`, `Require` and `RequireAPI`. Returning an empty ID, changing the ID or denying access revokes the current session and returns 403. Provider errors return 503 without revocation. Honor the request context and set timeouts on directory calls.
+- **SessionManager** is optional. `auth.Sessions()` returns nil unless configured. Use `NewMemorySessions()` for one process or `store.Sessions()` with [Redis](redisstore/README.md) for shared state. Changing between managed and unmanaged sessions requires a new login. Without an identity provider, use the normalized fingerprint as the user ID.
+
+After checking the caller's permissions, the application can call `List(ctx, userID)`, `Revoke(ctx, sessionID)`, `RevokeAll(ctx, userID)` or `RevokeByFingerprint(ctx, fingerprint)` on the manager. Listing shows registered, unexpired sessions without polling devices or directories. Revocation affects existing sessions only. To prevent future logins, change the access policy. Certgate does not register management routes.
+
+### Recent certificate verification
+
+```go
+router.POST("/auth/confirm", auth.FreshAuthHandler())
+router.POST("/approve", auth.RequireAPI(), auth.CSRF(), auth.RequireFreshAuth(2*time.Minute), approve)
+```
+
+Use a positive duration. A certificate login counts as verification. VPN SSO alone does not. When a protected action returns 401 with `fresh_auth_required`, POST to your confirmation route with the session cookie, CSRF token and the same client certificate. On 204, use the updated cookie and retry the action. The session ID, CSRF token and expiry stay unchanged.
+
+Expose confirmation on an HTTPS listener that requests a client certificate or through a trusted mTLS proxy. The handler checks the existing session and CSRF itself. It cannot force a new TLS handshake or PIN prompt. It does not sign the transaction.
+
+### Optional limits
+
+```go
+cfg.SessionLimit = 3
+cfg.Sessions = store.Sessions()
+cfg.RateLimiter = store
+cfg.RateLimit = 10
+cfg.RateLimitWindow = time.Minute
+```
+
+Here `store` is a [Redis store](redisstore/README.md). Each setting is independent. A positive session limit uses an in-memory manager if none is configured. For multiple processes use a shared `LimitedSessionManager`. At capacity, new logins return 409 without displacing existing sessions. Slots are counted per user ID or per certificate fingerprint without identity mapping. A disconnected client may occupy a slot until logout, revocation or expiry.
+
+`DistributedRateLimiter` replaces the local per-IP login counter. A negative `RateLimit` disables either limiter. Excess attempts return 429. A backend failure returns 503. Set the same limits and window across instances.
+
+### Prometheus and OpenTelemetry
+
+Pass your existing Prometheus registerer and OpenTelemetry tracer provider before calling `certgate.New`. The two packages work independently. Your application controls the metrics endpoint, tracing SDK and exporters.
+
+```go
+import (
+    cgprom "github.com/zoi1op/certgate/prometheus"
+    cgotel "github.com/zoi1op/certgate/opentelemetry"
+)
+```
+
+```go
+metrics, err := cgprom.New(registry)
+if err != nil {
+    return err
+}
+cfg.Metrics = metrics
+cfg.Tracer = cgotel.New(tracerProvider)
+```
+
+Reuse the collector for authenticators sharing a registry. The counter `certgate_checks_total` groups by `operation` and `result`. The histogram `certgate_check_duration_seconds` groups by operation. Spans are named `certgate.<operation>` with the attribute `certgate.result`. These adapters do not attach user IDs, addresses, fingerprints or error text.
+
+To chart login attempts per second by result in Prometheus, use:
+
+```promql
+sum by (result) (rate(certgate_checks_total{operation="login"}[5m]))
+```
+
+Colors belong to the graph renderer. In Grafana, set the legend to `{{result}}`, then add [field overrides](https://grafana.com/docs/grafana/latest/visualizations/panels-visualizations/configure-overrides/) by name. Choose **Color scheme → Single color** for each series, for example `ok` green, `rate_limited` amber and `access_denied` red.
+
+### GraphQL over HTTP
+
+Mount your existing GraphQL HTTP handler on a protected Gin route. Pass the session cookie and `X-CSRF-Token` with every POST, including queries.
+
+```go
+router.POST("/graphql", certgate.SecureHeaders(), auth.RequireAPI(), auth.CSRF(), gin.WrapH(graphqlHandler))
+```
+
+In the resolver, read the authenticated caller from the request context. This example assumes `IdentityProvider` is enabled.
+
+```go
+user, ok := certgate.IdentityFromContext(ctx)
+if !ok {
+    return nil, errors.New("authentication required")
+}
+return documents.FindForUser(ctx, user.ID, documentID)
+```
+
+Use `certgate.SessionFromContext(ctx)` for session metadata. For `/who` or `me`, return only the profile fields the client needs. Ignore caller IDs or roles supplied in query parameters, headers or variables. The application must enforce permissions for each object and action, including nested fields and mutations. Set query cost and depth limits on the GraphQL server. Long-lived subscriptions need separate authorization and session rechecks.
+
+### Optional VPN SSO
+
+Set `Config.VPN` to require an active, certificate-authenticated VPN connection instead of requesting the client certificate in the browser. The [OpenVPN provider and setup guide](providers/openvpn/README.md) cover one server with a routed IPv4 pool. The [example](example/main.go) enables this mode with `CERTGATE_VPN_DIR`, `CERTGATE_VPN_POOL` and `CERTGATE_VPN_CERT` in addition to the usual settings. Server-side hooks are required. Shared NAT and multi-user clients are unsuitable.
+
+### Optional token presence check
+
+Set `Config.Presence` before calling `certgate.New`. No agent, Redis or VPN is required by the library. Your application must supply a trusted source that can confirm whether this token is present. A valid certificate or an active VPN connection alone cannot prove that a USB token is still plugged in.
+
+```go
+cfg.Presence = certgate.PresenceFunc(func(ctx context.Context, s certgate.Session) (bool, error) {
+    return devices.Present(ctx, s.Fingerprint, s.VPNBinding)
+})
+cfg.PresenceTimeout = 2 * time.Second
+```
+
+Here `devices` is your own service. You can also implement `PresenceProvider` directly. Honor the context deadline and support concurrent calls. The session ID is new at login, and `VPNBinding` is empty outside VPN mode.
+
+- Certgate checks presence before issuing a cookie and on each call to `Require`, `RequireAPI` or `SessionFromRequest` with a valid session.
+- Return `false, nil` only for confirmed absence. Login returns 401. For an existing session Certgate revokes its ID and emits `ActionSessionRevoked`. Gin clears the cookie, then redirects browsers to login or returns 401 for APIs. Plugging the token back in requires a fresh session.
+- Return an error for missing, stale or uncertain data. Gin responds with 503 and keeps the session available for retry. `SessionFromRequest` returns false on failure. Logout with a valid CSRF token still works without a presence check.
+
+Checks run on requests. To detect removal and reinsertion between requests, the provider must retain removal history and compare it with the session. Use a shared revocation store across instances.
+
+### Existing Redis deployments
+
+Use [redisstore](redisstore/README.md) with an existing `go-redis/v9` client to share logout across instances. VPN is optional. Pass the result of `redisstore.New(rdb, "corp:portal:prod")` to `Config.Revocations` after checking the error. To share OpenVPN connections, use `store.OpenVPN(leaves...)` and the Redis server hooks. The default in-memory store and local OpenVPN provider need no Redis connection.
 
 ## Install
 
@@ -101,14 +236,14 @@ auth, _ := certgate.New(certgate.Config{
 
 The library only cares about the X.509 certificate the browser sends, so the token model doesn't matter. Tested/expected to work with the whole JaCarta line:
 
-- **JaCarta PKI, PKI/BIO, PKI/WebPass, PKI/Flash, PRO, LT, WebPass, U2F, SF, SF/ГОСТ, NFC**
-- **JaCarta-2 ГОСТ, JaCarta-2 PKI/ГОСТ, JaCarta-2 SE, JaCarta-2 PKI/BIO/ГОСТ, JaCarta-2 SF, JaCarta-2 PRO/ГОСТ, JaCarta-2 ГОСТ NFC**
-- **JaCarta-3 PKI, JaCarta-3 PKI/ГОСТ, JaCarta-3 ГОСТ, JaCarta-3 SE, JaCarta-3 NFC variants**
+- **JaCarta PKI, PKI/BIO, PKI/WebPass, PKI/Flash, PRO, LT, WebPass, U2F, SF, SF/GOST, NFC**
+- **JaCarta-2 GOST, JaCarta-2 PKI/GOST, JaCarta-2 SE, JaCarta-2 PKI/BIO/GOST, JaCarta-2 SF, JaCarta-2 PRO/GOST, JaCarta-2 GOST NFC**
+- **JaCarta-3 PKI, JaCarta-3 PKI/GOST, JaCarta-3 GOST, JaCarta-3 SE, JaCarta-3 NFC variants**
 - **JaCarta SecurBIO / JaCarta PKI/SecurBIO** (biometric USB token with a built-in scanner), **Aladdin LiveOffice**, **JaCarta Virtual Token**
 
-Biometrics (PKI/BIO, PKI/BIO/ГОСТ, SecurBIO) work transparently: fingerprint or PIN unlocks the token inside the device, and only then does the certificate appear in the browser. No app-side changes needed - the library just receives the cert and verifies it.
+Biometrics (PKI/BIO, PKI/BIO/GOST, SecurBIO) work transparently: fingerprint or PIN unlocks the token inside the device, and only then does the certificate appear in the browser. No app-side changes needed - the library just receives the cert and verifies it.
 
-RSA and ECDSA certificates (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) are verified fully against the CA bundle with Go's `crypto/x509`. GOST 34.10-2001/2012-256/512 certificates (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) are verified against the same CA bundle too: chain, signature, validity dates and `clientAuth` EKU (256-bit leaf signed by a 512-bit CA works). This uses [go-gostcrypto](https://github.com/tarantool/go-gostcrypto) (`x509gost`), pure Go, no cgo and no CryptoPro needed. Mixed chains also work (e.g. RSA root -> GOST intermediate -> GOST leaf): every link is checked by its own algorithm, with the issuer taken from the CA bundle or the TLS chain. If there is no GOST root in the bundle and no issuer can be found at all, the library falls back to the pinned SHA-256 fingerprint, the leaf dates and the `clientAuth` EKU check. `Config.VerifyChain` still replaces the built-in check (the leaf dates are checked first):
+RSA and ECDSA certificates (JaCarta PKI, PKI/GOST, SE, 3 PKI/GOST…) are verified fully against the CA bundle with Go's `crypto/x509`. GOST 34.10-2001/2012-256/512 certificates (JaCarta-2 GOST, JaCarta-3 GOST…) are verified against the same CA bundle too: chain, signature, validity dates and `clientAuth` EKU (256-bit leaf signed by a 512-bit CA works). This uses [go-gostcrypto](https://github.com/tarantool/go-gostcrypto) (`x509gost`), pure Go, no cgo and no CryptoPro needed. Mixed chains also work (e.g. RSA root -> GOST intermediate -> GOST leaf): every link is checked by its own algorithm, with the issuer taken from the CA bundle or the TLS chain. If there is no GOST root in the bundle and no issuer can be found at all, the library falls back to the pinned SHA-256 fingerprint, the leaf dates and the `clientAuth` EKU check. `Config.VerifyChain` still replaces the built-in check (the leaf dates are checked first):
 
 ```go
 auth, _ := certgate.New(certgate.Config{
@@ -126,7 +261,7 @@ auth, _ := certgate.New(certgate.Config{
 
 Works in Chrome/Edge on Windows with JaCarta CSP or CryptoPro CSP, and on Linux/macOS through p11-kit/OpenSC (tokens are CCID, no driver needed). The cert needs `clientAuth` EKU.
 
-**Yandex Browser:** on Windows it uses the same Windows certificate store (Schannel) as Chrome/Edge, so RSA/ECDSA certificates from JaCarta PKI, PKI/BIO, SecurBIO, PKI/ГОСТ and JaCarta-2/3 work with no extra code - just install JaCarta CSP or CryptoPro CSP. If Yandex Browser signs the handshake with a GOST cipher suite (CryptoPro GOST TLS), Go's `crypto/tls` can't terminate that connection: terminate mTLS on nginx with GOST support (or the CryptoPro stunnel/proxy) and pass the cert header to certgate with `CertFormatURLPEM`. The library then verifies the GOST leaf against your CA bundle (or falls back to fingerprint + dates + `clientAuth` EKU if there is no GOST root). On Linux/macOS Yandex Browser uses p11-kit/OpenSC the same way as Chromium.
+**Yandex Browser:** on Windows it uses the same Windows certificate store (Schannel) as Chrome/Edge, so RSA/ECDSA certificates from JaCarta PKI, PKI/BIO, SecurBIO, PKI/GOST and JaCarta-2/3 work with no extra code - just install JaCarta CSP or CryptoPro CSP. If Yandex Browser signs the handshake with a GOST cipher suite (CryptoPro GOST TLS), Go's `crypto/tls` can't terminate that connection: terminate mTLS on nginx with GOST support (or the CryptoPro stunnel/proxy) and pass the cert header to certgate with `CertFormatURLPEM`. The library then verifies the GOST leaf against your CA bundle (or falls back to fingerprint + dates + `clientAuth` EKU if there is no GOST root). On Linux/macOS Yandex Browser uses p11-kit/OpenSC the same way as Chromium.
 
 Only the X.509 PKI applet matters here: a JaCarta token shows one or more certificates, the browser lets the user pick one, certgate verifies the chosen leaf. OTP/WebPass and U2F models only work if the token also has a PKI certificate.
 
@@ -157,9 +292,17 @@ Found a bug? See [SECURITY.md](SECURITY.md).
 | Field | Default | |
 |---|---|---|
 | `CA` | - | trusted CA bundle (required) |
-| `Allowed` | - | pinned leaf SHA-256 list (required) |
+| `Allowed` | - | pinned leaf SHA-256 list, required unless Access is set |
+| `Access` | disabled | dynamic certificate access check |
+| `Identity` | disabled | certificate to employee lookup |
+| `Sessions` | disabled | active session manager |
+| `SessionLimit` | 0 | maximum active sessions per user |
+| `RateLimiter` | local | optional distributed login limiter |
+| `Metrics` / `Tracer` | disabled | application metrics and tracing adapters |
 | `SessionSecret` | - | HMAC key, ≥ 32 bytes (required) |
 | `SessionTTL` | 12h | session lifetime |
+| `Presence` | disabled | optional token presence provider |
+| `PresenceTimeout` | 2s | context deadline for each check |
 | `CookieName` | `certgate_session` | |
 | `CookieDomain` | host-only | e.g. `example.com` |
 | `CookiePath` | `/` | |

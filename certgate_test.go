@@ -247,7 +247,7 @@ func TestNoCertAndUntrustedAndUnpinned(t *testing.T) {
 	}
 }
 
-// httptest.NewRequest uses 192.0.2.1 as the remote IP.
+// В httptest адрес клиента по умолчанию 192.0.2.1.
 func trustTestProxy(c *Config) {
 	c.TrustedProxies = []string{"192.0.2.1"}
 }

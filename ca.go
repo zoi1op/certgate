@@ -289,6 +289,10 @@ func (a *Authenticator) verifyChain(r *http.Request, leaf *x509.Certificate) err
 	// ГОСТ-подпись Go не проверяет, поэтому ГОСТ-лист идёт в x509gost.
 	// handled=false - лист не ГОСТ или смешанная цепочка, дальше обычный путь.
 	if err != nil && (isUnsupportedAlg(err) || a.hasUnsupportedCA(leaf)) {
+		if len(a.allowed) == 0 {
+			// Без статического пина нужна проверенная цепочка.
+			return err
+		}
 		// Фолбэк по пину и срокам: EKU всё равно обязан разрешать clientAuth.
 		if !leafAllowsClientAuth(leaf) {
 			return errors.New("certgate: certificate EKU does not allow clientAuth")
