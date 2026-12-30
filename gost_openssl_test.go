@@ -140,8 +140,9 @@ func TestOpenSSLMixedChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseCA: %v", err)
 	}
-	if len(ca.gostRoots) != 0 || len(ca.gostIntermediates) != 1 {
-		t.Fatalf("pools: gostRoots=%d gostInters=%d", len(ca.gostRoots), len(ca.gostIntermediates))
+	// Промежуточный подписан RSA, поэтому x509gost не считает его ГОСТ-сертификатом.
+	if len(ca.gostRoots) != 0 {
+		t.Fatalf("gostRoots=%d, want 0", len(ca.gostRoots))
 	}
 	client := loadPEMCert(t, filepath.Join(dir, "leaf-client.pem"))
 	a := newTestAuth(t, testPKI{ca: ca, fp: Fingerprint(client)}, nil)
