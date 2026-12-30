@@ -91,6 +91,13 @@ func (a *Authenticator) decodeSession(token string) (Session, bool) {
 	if s.CertNotAfter > 0 && now >= s.CertNotAfter {
 		return Session{}, false
 	}
+	if s.CertNotBefore > 0 && now < s.CertNotBefore {
+		return Session{}, false
+	}
+	// Отозвана логаутом.
+	if a.revocations != nil && a.revocations.IsRevoked(s.ID, time.Unix(now, 0)) {
+		return Session{}, false
+	}
 	// Сертификат убрали из Allowed - сессия сразу мертва.
 	if _, ok := a.allowedFor(s.Fingerprint); !ok {
 		return Session{}, false
@@ -112,7 +119,9 @@ func (a *Authenticator) sessionFromRequest(r *http.Request) (Session, bool) {
 }
 
 func (a *Authenticator) setSessionCookie(w http.ResponseWriter, s Session) {
-	maxAge := int(time.Until(time.Unix(s.ExpiresAt, 0)).Seconds())
+	exp := time.Unix(s.ExpiresAt, 0)
+	// Unix-время сессии округлено вниз, поэтому MaxAge округляем вверх.
+	maxAge := int((exp.Sub(a.now()) + time.Second - 1) / time.Second)
 	if maxAge < 1 {
 		maxAge = 1
 	}
@@ -122,10 +131,10 @@ func (a *Authenticator) setSessionCookie(w http.ResponseWriter, s Session) {
 		Path:     a.cfg.CookiePath,
 		Domain:   a.cfg.CookieDomain,
 		MaxAge:   maxAge,
-		Expires:  time.Unix(s.ExpiresAt, 0).UTC(),
+		Expires:  exp.UTC(),
 		HttpOnly: true,
 		Secure:   !a.cfg.AllowInsecureHTTP,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: a.sameSite,
 	})
 }
 
@@ -139,7 +148,7 @@ func (a *Authenticator) clearSessionCookie(w http.ResponseWriter) {
 		Expires:  time.Unix(0, 0).UTC(),
 		HttpOnly: true,
 		Secure:   !a.cfg.AllowInsecureHTTP,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: a.sameSite,
 	})
 }
 

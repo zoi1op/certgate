@@ -15,6 +15,9 @@ type rateLimiter struct {
 	entries map[string]*limitEntry
 }
 
+// maxRateLimitEntries ограничивает память лимитера при разбросе IP.
+const maxRateLimitEntries = 1 << 16
+
 type limitEntry struct {
 	count int
 	reset time.Time
@@ -42,17 +45,24 @@ func (l *rateLimiter) allow(key string) bool {
 		return false
 	}
 	now := l.now()
+	if len(key) > 128 {
+		key = key[:128]
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.entries == nil {
 		l.entries = make(map[string]*limitEntry)
 	}
 	// Keep the map bounded; stale entries are dropped opportunistically.
-	if len(l.entries) > 4096 {
+	if len(l.entries) >= maxRateLimitEntries {
 		for k, e := range l.entries {
 			if !now.Before(e.reset) {
 				delete(l.entries, k)
 			}
+		}
+		// Всё ещё под завязку - сбрасываем счётчики, лишь бы не съесть память.
+		if len(l.entries) >= maxRateLimitEntries {
+			l.entries = make(map[string]*limitEntry)
 		}
 	}
 	e, ok := l.entries[key]

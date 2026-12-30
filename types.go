@@ -114,6 +114,10 @@ type Config struct {
 	// AllowInsecureHTTP убирает Secure у куки. Только для локалки по http.
 	AllowInsecureHTTP bool
 
+	// SameSite для куки сессии. Ноль - http.SameSiteLaxMode.
+	// None требует HTTPS (нельзя вместе с AllowInsecureHTTP).
+	SameSite http.SameSite
+
 	// LoginPath - роут входа. По умолчанию "/auth/login".
 	LoginPath string
 
@@ -132,9 +136,17 @@ type Config struct {
 
 	// MarkerHeader/MarkerValue помечают запрос, пришедший с mTLS-порта прокси.
 	// Заголовок с сертификатом верим только при совпадении. На публичном
-	// роутере эти заголовки надо сносить. Дефолт: "X-Certgate-Auth"/"mtls".
+	// роутере эти заголовки надо сносить, а MarkerValue лучше сделать
+	// случайным секретом прокси. Дефолт: "X-Certgate-Auth"/"mtls".
 	MarkerHeader string
 	MarkerValue  string
+
+	// TrustedProxies - IP или CIDR прокси, которым верим заголовок с
+	// сертификатом (вместе с маркером). Если задано, запрос с левого IP
+	// заголовок игнорирует - иначе любой, кто достучится до бэкенда мимо
+	// прокси, сможет прислать сертификат другого юзера. Пусто - как раньше:
+	// верим маркеру с любого адреса (но прямой TLS-сертификат в приоритете).
+	TrustedProxies []string
 
 	// ClientCertHeader - заголовок с сертификатом. По умолчанию "X-Client-Cert-Der-B64".
 	ClientCertHeader string
@@ -155,7 +167,11 @@ type Config struct {
 	// За прокси, который перезаписывает заголовки, - ClientIPFromHeaders.
 	ClientIP func(*http.Request) string
 
-	// VerifyChain заменяет встроенную проверку цепочки (Go x509 + фолбэк для ГОСТ).
+	// Revocations помнит разлогиненные сессии. nil - встроенная память процесса.
+	// Для нескольких инстансов передай общий стор (Redis и т.п.).
+	Revocations RevocationStore
+
+	// VerifyChain заменяет встроенную проверку цепочки (Go x509 + ГОСТ).
 	// Получает лист и все CA из бандла. Срок действия листа проверяется до вызова
 	// в любом случае. Пригодится, если нужно проверить ГОСТ-подпись через
 	// КриптоПро/openssl или pure-Go библиотеку.

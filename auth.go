@@ -24,11 +24,14 @@ const (
 // Authenticator verifies client certificates and manages login sessions.
 // Create it with New and register its handlers on a Gin engine.
 type Authenticator struct {
-	cfg     Config
-	key     []byte
-	allowed []PinnedCert
-	limiter *rateLimiter
-	now     func() time.Time
+	cfg            Config
+	key            []byte
+	allowed        []PinnedCert
+	limiter        *rateLimiter
+	trustedProxies []*net.IPNet
+	revocations    RevocationStore
+	sameSite       http.SameSite
+	now            func() time.Time
 }
 
 // New validates cfg, applies defaults and returns an Authenticator.
@@ -47,8 +50,8 @@ func New(cfg Config) (*Authenticator, error) {
 	a.key = append([]byte(nil), cfg.SessionSecret...)
 	a.allowed = make([]PinnedCert, 0, len(cfg.Allowed))
 	for i, p := range cfg.Allowed {
-		fp := normalizeFingerprint(p.SHA256)
-		if len(fp) != 64 {
+		fp, ok := NormalizeFingerprint(p.SHA256)
+		if !ok {
 			return nil, fmt.Errorf("certgate: Allowed[%d] has invalid SHA-256 fingerprint %q", i, p.SHA256)
 		}
 		a.allowed = append(a.allowed, PinnedCert{SHA256: fp, Label: p.Label})
@@ -67,11 +70,45 @@ func New(cfg Config) (*Authenticator, error) {
 		return nil, fmt.Errorf("certgate: invalid Config.CookieName %q", a.cfg.CookieName)
 	}
 	a.cfg.CookieDomain = strings.TrimPrefix(strings.TrimSpace(a.cfg.CookieDomain), ".")
+	if a.cfg.CookieDomain != "" && !validCookieDomain(a.cfg.CookieDomain) {
+		return nil, fmt.Errorf("certgate: invalid Config.CookieDomain %q", a.cfg.CookieDomain)
+	}
 	if a.cfg.CookiePath == "" {
 		a.cfg.CookiePath = "/"
 	}
 	if !strings.HasPrefix(a.cfg.CookiePath, "/") || strings.ContainsAny(a.cfg.CookiePath, "?#\r\n;") {
 		return nil, fmt.Errorf("certgate: invalid Config.CookiePath %q", a.cfg.CookiePath)
+	}
+	// Префиксы куки накладывают свои требования, проверяем сразу.
+	if strings.HasPrefix(a.cfg.CookieName, "__Host-") && (a.cfg.CookieDomain != "" || a.cfg.CookiePath != "/") {
+		return nil, errors.New("certgate: __Host- cookie requires empty CookieDomain and CookiePath /")
+	}
+	if strings.HasPrefix(a.cfg.CookieName, "__Secure-") && a.cfg.AllowInsecureHTTP {
+		return nil, errors.New("certgate: __Secure- cookie requires HTTPS (AllowInsecureHTTP is set)")
+	}
+
+	switch a.cfg.SameSite {
+	case 0, http.SameSiteDefaultMode, http.SameSiteLaxMode:
+		a.sameSite = http.SameSiteLaxMode
+	case http.SameSiteStrictMode:
+		a.sameSite = http.SameSiteStrictMode
+	case http.SameSiteNoneMode:
+		if a.cfg.AllowInsecureHTTP {
+			return nil, errors.New("certgate: SameSite=None requires HTTPS (AllowInsecureHTTP is set)")
+		}
+		a.sameSite = http.SameSiteNoneMode
+	default:
+		return nil, fmt.Errorf("certgate: unknown Config.SameSite %d", int(a.cfg.SameSite))
+	}
+
+	proxies, err := parseTrustedProxies(a.cfg.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
+	a.trustedProxies = proxies
+	a.revocations = a.cfg.Revocations
+	if a.revocations == nil {
+		a.revocations = NewMemoryRevocations()
 	}
 
 	if a.cfg.LoginPath == "" {
@@ -181,6 +218,44 @@ func validRoutePath(name, p string) error {
 		return fmt.Errorf("certgate: Config.%s must be an absolute path without query or fragment", name)
 	}
 	return nil
+}
+
+func validCookieDomain(s string) bool {
+	if s == "" || len(s) > 253 || strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// parseTrustedProxies принимает IP ("10.0.0.5") и CIDR ("10.0.0.0/8").
+func parseTrustedProxies(list []string) ([]*net.IPNet, error) {
+	out := make([]*net.IPNet, 0, len(list))
+	for _, raw := range list {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if ip := net.ParseIP(s); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				out = append(out, &net.IPNet{IP: v4, Mask: net.CIDRMask(32, 32)})
+			} else {
+				out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)})
+			}
+			continue
+		}
+		_, n, err := net.ParseCIDR(s)
+		if err != nil {
+			return nil, fmt.Errorf("certgate: invalid Config.TrustedProxies entry %q", raw)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 // RegisterRoutes mounts the login and logout handlers on router.
@@ -315,6 +390,7 @@ func (a *Authenticator) LogoutHandler() gin.HandlerFunc {
 			a.fail(c, f)
 			return
 		}
+		a.revocations.Revoke(sess.ID, time.Unix(sess.ExpiresAt, 0))
 		a.clearSessionCookie(c.Writer)
 		a.emit(Event{Action: ActionLogout, ClientIP: ip, UserAgent: ua, Certificate: &info})
 		c.Redirect(http.StatusSeeOther, a.cfg.DefaultNext)
