@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-The latest `v0.x` tag gets fixes. `main` is the development branch.
+The latest `v0.x` tag gets fixes. `develop` is the default/development branch, `main` tracks releases.
 
 ## Reporting a vulnerability
 
