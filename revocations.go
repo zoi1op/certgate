@@ -1,6 +1,7 @@
 package certgate
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -15,6 +16,27 @@ import (
 type RevocationStore interface {
 	Revoke(id string, until time.Time)
 	IsRevoked(id string, now time.Time) bool
+}
+
+// ContextRevocationStore сообщает об ошибках хранилища. При сбое вернём 503.
+type ContextRevocationStore interface {
+	RevocationStore
+	RevokeContext(ctx context.Context, id string, until time.Time) error
+	IsRevokedContext(ctx context.Context, id string, now time.Time) (bool, error)
+}
+
+func (a *Authenticator) revoke(ctx context.Context, s Session) error {
+	if manager := a.Sessions(); manager != nil {
+		if err := manager.Revoke(ctx, s.ID); err != nil {
+			return err
+		}
+	}
+	until := time.Unix(s.ExpiresAt, 0)
+	if store, ok := a.revocations.(ContextRevocationStore); ok {
+		return store.RevokeContext(ctx, s.ID, until)
+	}
+	a.revocations.Revoke(s.ID, until)
+	return nil
 }
 
 const (

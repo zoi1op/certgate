@@ -11,7 +11,152 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/zoi1op/certgate)](https://goreportcard.com/report/github.com/zoi1op/certgate)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Проверяет цепочку сертификата до твоего CA, сверяет SHA-256 отпечаток листа с белым списком и выдаёт куку-сессию, подписанную HMAC. Без БД и без хранилища сессий.
+Certgate проверяет цепочку до твоего CA, сверяет доступ по SHA-256 отпечатку и выдаёт подписанную HMAC куку. По умолчанию база не нужна.
+
+### Доступ, сотрудники и управление сессиями
+
+Подключай нужные механизмы до вызова `certgate.New`. В примере `directory` — справочник сотрудников из твоего приложения.
+
+```go
+cfg.Access = certgate.AccessFunc(func(ctx context.Context, cert certgate.CertificateInfo) (bool, error) {
+    return directory.Allowed(ctx, cert.Fingerprint)
+})
+cfg.Identity = certgate.IdentityFunc(func(ctx context.Context, cert certgate.CertificateInfo) (certgate.Identity, error) {
+    return directory.Resolve(ctx, cert.Fingerprint)
+})
+cfg.Sessions = certgate.NewMemorySessions()
+auth, err := certgate.New(cfg)
+if err != nil {
+    return err
+}
+auth.RegisterRoutes(router)
+router.GET("/me", auth.RequireAPI(), func(c *gin.Context) {
+    user, ok := certgate.IdentityFrom(c)
+    if !ok {
+        c.AbortWithStatus(http.StatusForbidden)
+        return
+    }
+    c.JSON(http.StatusOK, user)
+})
+```
+
+- **AccessProvider** проверяет отпечаток при входе и на каждом защищённом запросе. Можно задать `Allowed`, `Access` или оба сразу. В последнем случае сертификат должен пройти обе проверки. Без статического списка встроенная проверка требует подтверждённую цепочку, в том числе для ГОСТ.
+- **IdentityProvider** возвращает сотрудника с постоянным непустым ID до 256 байт. Из профиля в куку попадает только ID. Свежие данные доступны через `IdentityFrom(c)` в `SuccessHandler` и после `Require` или `RequireAPI`. При пустом ID, смене владельца или запрете доступа библиотека отзывает текущую сессию и отвечает 403. При ошибке провайдера возвращает 503 без отзыва. Учитывай контекст запроса и задай таймауты для вызовов справочника.
+- **SessionManager** включается отдельно. Без него `auth.Sessions()` вернёт nil. Для одного процесса подойдёт `NewMemorySessions()`, для нескольких — `store.Sessions()` из [redisstore](redisstore/README.ru.md). При включении или отключении учёта сессий потребуется войти заново. Без провайдера профилей ID пользователя в реестре совпадает с нормализованным отпечатком.
+
+Проверив права вызывающего, приложение может вызвать у менеджера `List(ctx, userID)`, `Revoke(ctx, sessionID)`, `RevokeAll(ctx, userID)` или `RevokeByFingerprint(ctx, fingerprint)`. Список содержит зарегистрированные сессии с неистёкшим сроком, без опроса устройств и справочника. Отзыв завершает текущие сессии. Чтобы запретить повторный вход, измени правила доступа. Библиотека не добавляет маршруты управления.
+
+### Повторная проверка сертификата
+
+```go
+router.POST("/auth/confirm", auth.FreshAuthHandler())
+router.POST("/approve", auth.RequireAPI(), auth.CSRF(), auth.RequireFreshAuth(2*time.Minute), approve)
+```
+
+Задай положительный интервал. Вход по сертификату засчитывается как подтверждение. Автоматический вход через VPN сам по себе его не даёт. Если операция вернула 401 с кодом `fresh_auth_required`, отправь POST на маршрут подтверждения с кукой, CSRF-токеном и тем же сертификатом. После ответа 204 повтори операцию с обновлённой кукой. ID сессии, CSRF-токен и срок действия не меняются.
+
+Для подтверждения нужен HTTPS с запросом сертификата или доверенный mTLS-прокси. Обработчик сам проверяет сессию и CSRF. Он не может принудительно начать новое TLS-соединение или запросить PIN. Подпись самой операции он не выполняет.
+
+### Лимиты
+
+```go
+cfg.SessionLimit = 3
+cfg.Sessions = store.Sessions()
+cfg.RateLimiter = store
+cfg.RateLimit = 10
+cfg.RateLimitWindow = time.Minute
+```
+
+Здесь `store` — [хранилище Redis](redisstore/README.ru.md). Лимиты включаются независимо. Если задать только положительный `SessionLimit`, сессии хранятся в памяти процесса. Для нескольких серверов нужен общий `LimitedSessionManager`. При достижении лимита новый вход получит 409, действующие сессии сохранятся. Считаем по ID сотрудника, без профиля — по отпечатку. При обрыве связи сессия может занимать место до выхода, отзыва или истечения срока.
+
+`DistributedRateLimiter` заменяет локальный счётчик попыток входа по IP. Отрицательный `RateLimit` отключает любой из них. При превышении лимита вернётся 429, при сбое хранилища — 503. На всех серверах задай одинаковые лимиты и длительность окна.
+
+### Prometheus и OpenTelemetry
+
+Передай реестр Prometheus и провайдер трассировки до вызова `certgate.New`. Пакеты подключаются независимо. Маршрут метрик, SDK и экспорт данных настраивает приложение.
+
+```go
+import (
+    cgprom "github.com/zoi1op/certgate/prometheus"
+    cgotel "github.com/zoi1op/certgate/opentelemetry"
+)
+```
+
+```go
+metrics, err := cgprom.New(registry)
+if err != nil {
+    return err
+}
+cfg.Metrics = metrics
+cfg.Tracer = cgotel.New(tracerProvider)
+```
+
+Для одного реестра создай сборщик один раз. Счётчик `certgate_checks_total` разбит по операции и результату, гистограмма `certgate_check_duration_seconds` — по операции. Спаны называются `certgate.<operation>`, результат записывается в `certgate.result`. Адаптеры не добавляют ID пользователей, IP, отпечатки или текст ошибок.
+
+Запрос PromQL для графика попыток входа в секунду с разбивкой по результату
+
+```promql
+sum by (result) (rate(certgate_checks_total{operation="login"}[5m]))
+```
+
+Цвета задаются на графике. В Grafana установи легенду `{{result}}` и добавь [правила для отдельных рядов](https://grafana.com/docs/grafana/latest/visualizations/panels-visualizations/configure-overrides/) по имени. В **Color scheme → Single color** можно выбрать, например, зелёный для `ok`, жёлтый для `rate_limited` и красный для `access_denied`.
+
+### GraphQL через HTTP
+
+Подключи свой GraphQL-обработчик к защищённому маршруту Gin. Для каждого POST, в том числе для чтения, передавай куку сессии и `X-CSRF-Token`.
+
+```go
+router.POST("/graphql", certgate.SecureHeaders(), auth.RequireAPI(), auth.CSRF(), gin.WrapH(graphqlHandler))
+```
+
+В резолвере бери сотрудника из контекста запроса. Для этого примера нужен `IdentityProvider`.
+
+```go
+user, ok := certgate.IdentityFromContext(ctx)
+if !ok {
+    return nil, errors.New("authentication required")
+}
+return documents.FindForUser(ctx, user.ID, documentID)
+```
+
+Данные сессии доступны через `certgate.SessionFromContext(ctx)`. Для `/who` или `me` возвращай только нужные клиенту поля профиля. Не бери ID текущего сотрудника и его роль из параметров, заголовков или переменных GraphQL. Права на конкретные объекты и действия проверяет приложение, в том числе для вложенных полей и мутаций. Ограничения глубины и стоимости запросов задай в GraphQL-сервере. Для долгих подписок отдельно проверяй права и актуальность сессии.
+
+### Вход через VPN
+
+Если задать `Config.VPN`, Certgate потребует активное VPN-подключение с клиентским сертификатом. Браузеру запрашивать сертификат не придётся. [Инструкция для OpenVPN](providers/openvpn/README.ru.md) рассчитана на один сервер с маршрутизируемым пулом IPv4. В [примере](example/main.go) дополнительно задай `CERTGATE_VPN_DIR`, `CERTGATE_VPN_POOL` и `CERTGATE_VPN_CERT`. Нужен доступ к настройкам VPN-сервера. Общий NAT и компьютеры с несколькими пользователями для такого входа не подходят.
+
+### Проверка наличия токена
+
+Задай `Config.Presence` перед вызовом `certgate.New`. Библиотека не требует установки агента, Redis или VPN. Нужен доверенный источник, который знает, подключён ли токен. По одному сертификату или активному VPN это определить нельзя.
+
+```go
+cfg.Presence = certgate.PresenceFunc(func(ctx context.Context, s certgate.Session) (bool, error) {
+    return devices.Present(ctx, s.Fingerprint, s.VPNBinding)
+})
+cfg.PresenceTimeout = 2 * time.Second
+```
+
+Здесь `devices` — твой сервис. Можно также реализовать интерфейс `PresenceProvider` напрямую. Учитывай отмену контекста и параллельные вызовы. При входе ID сессии новый, а без VPN поле `VPNBinding` пустое.
+
+- Certgate проверяет токен перед выдачей куки и при каждом вызове `Require`, `RequireAPI` или `SessionFromRequest` с действующей сессией.
+- Возвращай `false, nil`, только когда точно знаешь, что токена нет. При входе клиент получит 401. Если сессия уже есть, Certgate отзовёт её и отправит событие `ActionSessionRevoked`. Gin удалит куку, браузер перенаправит на вход, а API вернёт 401. Когда токен вставят обратно, понадобится новая сессия.
+- Если данные отсутствуют, устарели или сервис недоступен, верни ошибку. Gin ответит 503 без отзыва сессии. `SessionFromRequest` вернёт false. Выйти с действующим CSRF-токеном можно и без проверки устройства.
+
+Проверка идёт по запросу. Чтобы заметить извлечение и повторное подключение между запросами, провайдер должен хранить историю извлечений и сверять её с сессией. Для нескольких серверов используй общее хранилище отзывов.
+
+### Если на сайте уже есть Redis
+
+Передай существующий клиент `go-redis/v9` в [redisstore](redisstore/README.ru.md). Тогда выход на одном сервере отзовёт куку на всех серверах сайта. VPN для этого не нужен.
+
+```go
+store, err := redisstore.New(rdb, "corp:portal:prod")
+if err != nil {
+    return err
+}
+cfg.Revocations = store
+```
+
+Для входа через OpenVPN можно отдельно подключить `store.OpenVPN(leaves...)`. Без Redis по-прежнему работают отзыв в памяти и файловый провайдер.
 
 ## Установка
 
@@ -36,7 +181,7 @@ go get github.com/zoi1op/certgate
 
 ## Использование
 
-Рабочий пример с прямым TLS - в [example/main.go](example/main.go).
+Рабочий пример с прямым TLS - в [example/main.go](example/main.go). Задай `CERTGATE_CA`, `CERTGATE_FP` и `CERTGATE_SECRET` (случайный секрет длиной от 32 байт). Положи серверный сертификат и ключ в `cert.pem` и `key.pem`.
 
 ```go
 ca, _ := certgate.LoadCAFile("jacarta-ca.pem")
@@ -53,6 +198,7 @@ if err != nil {
 }
 
 r := gin.Default()
+r.Use(certgate.SecureHeaders())
 auth.RegisterRoutes(r)
 
 r.GET("/panel", auth.Require(), func(c *gin.Context) {
@@ -76,7 +222,7 @@ openssl x509 -in client.cer -inform DER -noout -fingerprint -sha256
 
 Браузер предлагает сертификат только на хосте, который его явно просит. Если сайт за Cloudflare или CDN, токен до прокси не доходит - поэтому логин вешают на отдельный DNS-only хост на другом порту, mTLS-terminate там, а сертификат прокидывают в приложение.
 
-Подойдёт любой прокси, который умеет передать клиентский сертификат: base64 DER в `X-Client-Cert-Der-B64` (у Caddy это `{http.request.tls.client.certificate_der_base64}`) или URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, у nginx `$ssl_client_escaped_cert`). Плюс маркерный заголовок `X-Certgate-Auth: mtls` - без него заголовку с сертификатом не верим, так что на публичных роутах в тот же бэкенд сноси оба заголовка. Для надёжности задай `TrustedProxies` (IP/CIDR своих прокси): тогда с чужих адресов заголовок с сертификатом игнорируется.
+Подойдёт любой прокси, который умеет передать клиентский сертификат: base64 DER в `X-Client-Cert-Der-B64` (у Caddy это `{http.request.tls.client.certificate_der_base64}`) или URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, у nginx `$ssl_client_escaped_cert`).
 
 ```go
 auth, _ := certgate.New(certgate.Config{
@@ -89,12 +235,12 @@ auth, _ := certgate.New(certgate.Config{
 	DefaultNext:      "/panel",
 	CookieDomain:     "example.com", // кука с auth.* должна доходить до example.com
 	ClientCertHeader: "X-Client-Cert-Der-B64",
-	TrustedProxies:   []string{"10.0.0.0/8", "127.0.0.1"},
+	TrustedProxies:   []string{"10.0.0.5"},
 	ClientIP:         certgate.ClientIPFromHeaders("X-Forwarded-For"),
 })
 ```
 
-Заголовку с сертификатом верим только при маркерном заголовке (и с `TrustedProxies`, если задано) - см. выше. Для nginx: `ClientCertFormat: certgate.CertFormatURLPEM`.
+**При обновлении** укажи в `TrustedProxies` адреса прокси, которые подключаются к приложению. Пустой список отключает приём сертификатов из заголовков. После проверки mTLS прокси должен сам выставлять сертификат и маркер `X-Certgate-Auth: mtls`, а на остальных маршрутах удалять оба заголовка. Используй `ClientIPFromHeaders` только если весь трафик идёт через прокси, который перезаписывает этот заголовок.
 
 ## Поддерживаемые токены
 
@@ -144,7 +290,7 @@ auth, _ := certgate.New(certgate.Config{
 - CSRF-токен привязан к ID сессии через HMAC и сравнивается за константное время; нужен в `CSRF()` и на логауте.
 - `next` проверяется: только локальные пути, open redirect исключён.
 - Лимит попыток входа с IP включён по умолчанию; `ClientIPFromHeaders` - только с заголовками, которые перезаписывает твой прокси.
-- Заголовку с сертификатом от прокси верим только вместе с маркерным заголовком (и с `TrustedProxies`, если задано); размер заголовка и куки ограничен, map'ы ограничены.
+- Заголовку с сертификатом от прокси верим только вместе с маркерным заголовком и только от прокси из `TrustedProxies`; размер заголовка и куки ограничен, map'ы ограничены.
 - ГОСТ-цепочки криптографически проверяются (цепочка, подпись, EKU, сроки) по CA-бандлу, если в нём есть ГОСТ-корень, включая смешанные цепочки (RSA/ECDSA-звено рядом с ГОСТ-звеньями).
 - Детали ошибок остаются в `Failure.Err` и аудите, клиенту не уходят.
 - `SecureHeaders()` - необязательная Gin-мидлварь с `no-store`, `nosniff`, `DENY`, `no-referrer`.
@@ -156,9 +302,17 @@ auth, _ := certgate.New(certgate.Config{
 | Поле | Дефолт | |
 |---|---|---|
 | `CA` | - | доверенные CA (обязательно) |
-| `Allowed` | - | белый список SHA-256 листьев (обязательно) |
+| `Allowed` | - | отпечатки SHA-256, обязательны без Access |
+| `Access` | отключено | проверка доступа по сертификату |
+| `Identity` | отключено | поиск сотрудника по сертификату |
+| `Sessions` | отключено | учёт и отзыв активных сессий |
+| `SessionLimit` | 0 | максимум активных сессий сотрудника |
+| `RateLimiter` | локальный | общий счётчик попыток входа |
+| `Metrics` / `Tracer` | отключено | адаптеры метрик и трассировки |
 | `SessionSecret` | - | ключ HMAC, ≥ 32 байт (обязательно) |
 | `SessionTTL` | 12ч | время жизни сессии |
+| `Presence` | отключено | проверка наличия токена |
+| `PresenceTimeout` | 2с | срок действия контекста одной проверки |
 | `CookieName` | `certgate_session` | |
 | `CookieDomain` | только хост | например `example.com` |
 | `CookiePath` | `/` | |
@@ -169,7 +323,7 @@ auth, _ := certgate.New(certgate.Config{
 | `NextParam` | `next` | |
 | `DefaultNext` | `/` | локальный путь |
 | `MarkerHeader` / `MarkerValue` | `X-Certgate-Auth` / `mtls` | маркер доверия от прокси |
-| `TrustedProxies` | любые | IP/CIDR, которым можно слать заголовок с сертификатом |
+| `TrustedProxies` | отключено | IP/CIDR, которым можно слать заголовок с сертификатом |
 | `ClientCertHeader` | `X-Client-Cert-Der-B64` | |
 | `ClientCertFormat` | `base64-der` | или `url-pem` |
 | `RateLimit` / `RateLimitWindow` | 30 / 1м | минус - выключить |

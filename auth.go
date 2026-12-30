@@ -2,6 +2,7 @@ package certgate
 
 import (
 	"crypto/rand"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -21,8 +22,7 @@ const (
 	maxUserAgentLen        = 200
 )
 
-// Authenticator verifies client certificates and manages login sessions.
-// Create it with New and register its handlers on a Gin engine.
+// Authenticator проверяет сертификаты и ведёт сессии.
 type Authenticator struct {
 	cfg            Config
 	key            []byte
@@ -34,19 +34,44 @@ type Authenticator struct {
 	now            func() time.Time
 }
 
-// New validates cfg, applies defaults and returns an Authenticator.
+// New проверяет настройки и подставляет значения по умолчанию.
 func New(cfg Config) (*Authenticator, error) {
 	if cfg.CA == nil || cfg.CA.roots == nil || cfg.CA.intermediates == nil {
 		return nil, errors.New("certgate: Config.CA is required (use LoadCAFile or ParseCA)")
 	}
-	if len(cfg.Allowed) == 0 {
-		return nil, errors.New("certgate: Config.Allowed must contain at least one pinned certificate")
+	if len(cfg.Allowed) == 0 && cfg.Access == nil {
+		return nil, errors.New("certgate: Config.Allowed or Config.Access is required")
+	}
+	if f, ok := cfg.Access.(AccessFunc); ok && f == nil {
+		return nil, errors.New("certgate: nil AccessFunc")
+	}
+	if f, ok := cfg.Identity.(IdentityFunc); ok && f == nil {
+		return nil, errors.New("certgate: nil IdentityFunc")
 	}
 	if len(cfg.SessionSecret) < 32 {
 		return nil, errors.New("certgate: Config.SessionSecret must be at least 32 bytes")
 	}
 
 	a := &Authenticator{cfg: cfg, now: time.Now}
+	if cfg.SessionLimit < 0 {
+		return nil, errors.New("certgate: negative Config.SessionLimit")
+	}
+	if cfg.SessionLimit > 0 {
+		if cfg.Sessions == nil {
+			a.cfg.Sessions = NewMemorySessions()
+		} else if _, ok := cfg.Sessions.(LimitedSessionManager); !ok {
+			return nil, errors.New("certgate: SessionLimit requires a LimitedSessionManager")
+		}
+	}
+	if f, ok := cfg.Presence.(PresenceFunc); ok && f == nil {
+		return nil, errors.New("certgate: nil PresenceFunc")
+	}
+	if cfg.PresenceTimeout < 0 {
+		return nil, errors.New("certgate: negative Config.PresenceTimeout")
+	}
+	if cfg.PresenceTimeout == 0 {
+		a.cfg.PresenceTimeout = 2 * time.Second
+	}
 	a.key = append([]byte(nil), cfg.SessionSecret...)
 	a.allowed = make([]PinnedCert, 0, len(cfg.Allowed))
 	for i, p := range cfg.Allowed {
@@ -109,6 +134,9 @@ func New(cfg Config) (*Authenticator, error) {
 		return nil, err
 	}
 	a.trustedProxies = proxies
+	if err := a.configureVPN(); err != nil {
+		return nil, err
+	}
 	a.revocations = a.cfg.Revocations
 	if a.revocations == nil {
 		a.revocations = NewMemoryRevocations()
@@ -261,25 +289,21 @@ func parseTrustedProxies(list []string) ([]*net.IPNet, error) {
 	return out, nil
 }
 
-// RegisterRoutes mounts the login and logout handlers on router.
+// RegisterRoutes добавляет маршруты входа и выхода.
 func (a *Authenticator) RegisterRoutes(router gin.IRouter) {
 	router.GET(a.cfg.LoginPath, a.LoginHandler())
 	router.POST(a.cfg.LogoutPath, a.LogoutHandler())
 }
 
-// LoginHandler returns the Gin handler for the certificate login endpoint.
-//
-// It reads the client certificate, verifies its chain against the configured
-// CA bundle, checks the pinned SHA-256 fingerprint, sets the session cookie and
-// redirects (303) to a safe next path. Configure SuccessHandler to replace the
-// redirect.
+// LoginHandler проверяет цепочку и отпечаток, выдаёт куку и отправляет на next.
 func (a *Authenticator) LoginHandler() gin.HandlerFunc {
-	return func(c *gin.Context) {
+	return a.observe("login", func(c *gin.Context) {
 		next := a.SafeNext(c.Query(a.cfg.NextParam))
 		ip := a.clientIP(c.Request)
 		ua := truncate(c.Request.UserAgent(), maxUserAgentLen)
 
-		if !a.limiter.allow(ip) {
+		allowed, limitErr := a.allowLogin(c.Request.Context(), ip)
+		if !allowed || limitErr != nil {
 			f := Failure{
 				Kind:     FailureRateLimited,
 				Status:   http.StatusTooManyRequests,
@@ -287,12 +311,40 @@ func (a *Authenticator) LoginHandler() gin.HandlerFunc {
 				Next:     next,
 				ClientIP: ip,
 			}
+			if limitErr != nil {
+				f.Kind, f.Status = FailureProviderUnavailable, http.StatusServiceUnavailable
+				f.Reason, f.Err = "rate limiter unavailable", limitErr
+			}
 			a.emit(Event{Action: ActionLoginFailed, ClientIP: ip, UserAgent: ua, Next: next, Reason: string(f.Kind)})
 			a.fail(c, f)
 			return
 		}
 
-		leaf := a.clientCertificate(c.Request)
+		var leaf *x509.Certificate
+		var vpnBinding string
+		verifyRequest := c.Request
+		if a.cfg.VPN == nil {
+			leaf = a.clientCertificate(c.Request)
+		} else {
+			identity, err := a.resolveVPN(c.Request)
+			if err != nil {
+				f := Failure{
+					Kind:     FailureNoVPN,
+					Status:   http.StatusUnauthorized,
+					Reason:   "active VPN connection required",
+					Err:      err,
+					Next:     next,
+					ClientIP: ip,
+				}
+				a.emit(Event{Action: ActionLoginFailed, ClientIP: ip, UserAgent: ua, Next: next, Reason: string(f.Kind)})
+				a.fail(c, f)
+				return
+			}
+			leaf = identity.Certificate
+			vpnBinding = identity.binding()
+			// Цепочка браузера к VPN не относится.
+			verifyRequest = &http.Request{}
+		}
 		if leaf == nil {
 			f := Failure{
 				Kind:     FailureNoCertificate,
@@ -307,7 +359,7 @@ func (a *Authenticator) LoginHandler() gin.HandlerFunc {
 		}
 
 		info := a.certificateInfo(leaf)
-		if err := a.verifyChain(c.Request, leaf); err != nil {
+		if err := a.verifyChain(verifyRequest, leaf); err != nil {
 			f := Failure{
 				Kind:        FailureUntrustedCertificate,
 				Status:      http.StatusForbidden,
@@ -322,7 +374,7 @@ func (a *Authenticator) LoginHandler() gin.HandlerFunc {
 			return
 		}
 
-		if _, ok := a.allowedFor(info.Fingerprint); !ok {
+		if _, ok := a.allowedFor(info.Fingerprint); len(a.allowed) != 0 && !ok {
 			f := Failure{
 				Kind:        FailureCertificateNotAllowed,
 				Status:      http.StatusForbidden,
@@ -336,6 +388,14 @@ func (a *Authenticator) LoginHandler() gin.HandlerFunc {
 			return
 		}
 
+		user, err := a.resolveUser(c.Request.Context(), info)
+		if err != nil {
+			f := providerFailure(err, ip)
+			f.Certificate, f.Next = &info, next
+			a.emit(Event{Action: ActionLoginFailed, ClientIP: ip, UserAgent: ua, Certificate: &info, Next: next, Reason: string(f.Kind)})
+			a.fail(c, f)
+			return
+		}
 		sess, err := a.newSession(leaf, info.Fingerprint, info.SerialNumber)
 		if err != nil {
 			f := Failure{
@@ -352,6 +412,32 @@ func (a *Authenticator) LoginHandler() gin.HandlerFunc {
 			return
 		}
 
+		sess.VPNBinding = vpnBinding
+		if a.cfg.VPN == nil {
+			sess.AuthenticatedAt = sess.IssuedAt
+		}
+		sess.UserID = user.ID
+		if err := a.checkPresence(c.Request.Context(), sess); err != nil {
+			f := presenceFailure(err, ip)
+			f.Certificate, f.Next = &info, next
+			a.emit(Event{Action: ActionLoginFailed, ClientIP: ip, UserAgent: ua, Certificate: &info, Next: next, Reason: string(f.Kind)})
+			a.fail(c, f)
+			return
+		}
+		if a.Sessions() != nil {
+			if err := a.registerSession(c.Request.Context(), sess); err != nil {
+				if errors.Is(err, ErrSessionLimit) {
+					a.emit(Event{Action: ActionLoginFailed, ClientIP: ip, UserAgent: ua, Certificate: &info, Next: next, Reason: string(FailureSessionLimit)})
+					a.fail(c, Failure{Kind: FailureSessionLimit, Status: http.StatusConflict, Reason: "session limit reached",
+						ClientIP: ip, Certificate: &info, Next: next, Err: err})
+					return
+				}
+				a.emit(Event{Action: ActionLoginFailed, ClientIP: ip, UserAgent: ua, Certificate: &info, Next: next, Reason: "session store unavailable"})
+				a.storeFailure(c, err, false)
+				return
+			}
+		}
+		setAuthContext(c, sess, user)
 		a.setSessionCookie(c.Writer, sess)
 		a.emit(Event{Action: ActionLoginOK, ClientIP: ip, UserAgent: ua, Certificate: &info, Next: next})
 		if a.cfg.SuccessHandler != nil {
@@ -359,21 +445,25 @@ func (a *Authenticator) LoginHandler() gin.HandlerFunc {
 			return
 		}
 		c.Redirect(http.StatusSeeOther, next)
-	}
+	})
 }
 
-// LogoutHandler returns the Gin handler that clears the session. It requires
-// POST and a valid CSRF token, supplied as the "csrf" form field or the
-// X-CSRF-Token header. It responds with 303 to Config.DefaultNext.
+// LogoutHandler отзывает сессию. Нужен POST с токеном в X-CSRF-Token или поле csrf.
 func (a *Authenticator) LogoutHandler() gin.HandlerFunc {
-	return func(c *gin.Context) {
+	return a.observe("logout", func(c *gin.Context) {
 		if c.Request.Method != http.MethodPost {
+			markFailure(c, "method_not_allowed")
 			c.AbortWithStatusJSON(http.StatusMethodNotAllowed, gin.H{"error": "method_not_allowed"})
 			return
 		}
 		ip := a.clientIP(c.Request)
 		ua := truncate(c.Request.UserAgent(), maxUserAgentLen)
-		sess, ok := a.sessionFromRequest(c.Request)
+		// Выйти можно и без токена или VPN.
+		sess, ok, err := a.cookieSession(c.Request)
+		if err != nil {
+			a.storeFailure(c, err, true)
+			return
+		}
 		if !ok {
 			a.clearSessionCookie(c.Writer)
 			c.Redirect(http.StatusSeeOther, a.cfg.DefaultNext)
@@ -393,49 +483,65 @@ func (a *Authenticator) LogoutHandler() gin.HandlerFunc {
 			a.fail(c, f)
 			return
 		}
-		a.revocations.Revoke(sess.ID, time.Unix(sess.ExpiresAt, 0))
+		if err := a.revoke(c.Request.Context(), sess); err != nil {
+			a.storeFailure(c, err, true)
+			return
+		}
 		a.clearSessionCookie(c.Writer)
 		a.emit(Event{Action: ActionLogout, ClientIP: ip, UserAgent: ua, Certificate: &info})
 		c.Redirect(http.StatusSeeOther, a.cfg.DefaultNext)
-	}
+	})
 }
 
-// Require is Gin middleware for browser routes. Without a valid session it
-// redirects (303) to the login URL with next set to the current request URI.
-// On success the session is stored in the context for SessionFrom.
+// Require отправляет на вход, если сессии нет.
 func (a *Authenticator) Require() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		sess, ok := a.sessionFromRequest(c.Request)
-		if !ok {
-			next := a.SafeNext(c.Request.URL.RequestURI())
-			c.Redirect(http.StatusSeeOther, a.LoginURL(next))
-			c.Abort()
-			return
-		}
-		c.Set(sessionContextKey, sess)
-		c.Next()
-	}
+	return a.require(false)
 }
 
-// RequireAPI is Gin middleware for API routes. Without a valid session it
-// responds with 401 JSON {"error":"unauthorized"}.
+// RequireAPI возвращает 401, если сессии нет.
 func (a *Authenticator) RequireAPI() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		sess, ok := a.sessionFromRequest(c.Request)
+	return a.require(true)
+}
+
+func (a *Authenticator) require(api bool) gin.HandlerFunc {
+	return a.observe("session", func(c *gin.Context) {
+		sess, user, ok, err := a.sessionFromRequest(c.Request)
+		switch {
+		case err == errAccessDenied:
+			a.clearSessionCookie(c.Writer)
+			a.fail(c, providerFailure(err, a.clientIP(c.Request)))
+			return
+		case errors.Is(err, errProviderUnavailable):
+			a.fail(c, providerFailure(err, a.clientIP(c.Request)))
+			return
+		case err == errTokenAbsent:
+			a.clearSessionCookie(c.Writer)
+		case errors.Is(err, errPresenceUnavailable):
+			a.fail(c, presenceFailure(err, a.clientIP(c.Request)))
+			return
+		case err != nil:
+			a.storeFailure(c, err, false)
+			return
+		}
 		if !ok {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			markFailure(c, FailureNoSession)
+			if api {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			} else {
+				next := a.SafeNext(c.Request.URL.RequestURI())
+				c.Redirect(http.StatusSeeOther, a.LoginURL(next))
+				c.Abort()
+			}
 			return
 		}
 		c.Set(sessionContextKey, sess)
-		c.Next()
-	}
+		setAuthContext(c, sess, user)
+	})
 }
 
-// CSRF is Gin middleware that requires a valid session (set by Require or
-// RequireAPI) and a valid CSRF token in the X-CSRF-Token header or the "csrf"
-// form field. Failures go through Config.FailureHandler.
+// CSRF проверяет X-CSRF-Token или поле csrf. Ставь после Require или RequireAPI.
 func (a *Authenticator) CSRF() gin.HandlerFunc {
-	return func(c *gin.Context) {
+	return a.observe("csrf", func(c *gin.Context) {
 		sess, ok := SessionFrom(c)
 		if !ok {
 			f := Failure{
@@ -460,19 +566,15 @@ func (a *Authenticator) CSRF() gin.HandlerFunc {
 			a.fail(c, f)
 			return
 		}
-		c.Next()
-	}
+	})
 }
 
-// SessionFrom returns the authenticated session stored by Require or
-// RequireAPI.
+// SessionFrom достаёт сессию из контекста Gin.
 func SessionFrom(c *gin.Context) (Session, bool) {
-	v, ok := c.Get(sessionContextKey)
-	if !ok {
+	if c.Request == nil {
 		return Session{}, false
 	}
-	s, ok := v.(Session)
-	return s, ok
+	return SessionFromContext(c.Request.Context())
 }
 
 func (a *Authenticator) csrfFromRequest(c *gin.Context) string {
@@ -482,7 +584,25 @@ func (a *Authenticator) csrfFromRequest(c *gin.Context) string {
 	return c.PostForm("csrf")
 }
 
+func presenceFailure(err error, ip string) Failure {
+	if err == errTokenAbsent {
+		return Failure{Kind: FailureTokenAbsent, Status: http.StatusUnauthorized, Reason: "token is not present", ClientIP: ip}
+	}
+	return Failure{Kind: FailurePresenceUnavailable, Status: http.StatusServiceUnavailable,
+		Reason: "token presence check unavailable", ClientIP: ip, Err: err}
+}
+
+func (a *Authenticator) storeFailure(c *gin.Context, err error, logout bool) {
+	ip := a.clientIP(c.Request)
+	if logout {
+		a.emit(Event{Action: ActionLogoutFailed, ClientIP: ip, Reason: "session store unavailable"})
+	}
+	a.fail(c, Failure{Kind: FailureInternal, Status: http.StatusServiceUnavailable,
+		Reason: "session store unavailable", ClientIP: ip, Err: err})
+}
+
 func (a *Authenticator) fail(c *gin.Context, f Failure) {
+	markFailure(c, f.Kind)
 	a.cfg.FailureHandler(c, f)
 	c.Abort()
 }
@@ -513,10 +633,8 @@ func remoteHost(r *http.Request) string {
 	return host
 }
 
-// ClientIPFromHeaders returns a Config.ClientIP function that reads the first
-// valid IP from the given headers (in order) and falls back to RemoteAddr.
-// Only use headers that your reverse proxy overwrites; otherwise clients can
-// spoof them and bypass per-IP rate limiting.
+// ClientIPFromHeaders берёт первый корректный IP или RemoteAddr.
+// Используй только заголовки, которые прокси перезаписывает.
 func ClientIPFromHeaders(headers ...string) func(*http.Request) string {
 	return func(r *http.Request) string {
 		for _, h := range headers {
@@ -541,7 +659,6 @@ func truncate(s string, n int) string {
 	return string(r[:n])
 }
 
-// newSessionID exists so tests can replace randomness if ever needed.
 var newSessionID = func() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {

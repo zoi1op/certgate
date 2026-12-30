@@ -1,6 +1,7 @@
 package certgate
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,7 +16,10 @@ import (
 	"time"
 )
 
-const csrfDomain = "certgate-csrf|"
+const (
+	csrfDomain         = "certgate-csrf|"
+	vpnCookieMACPrefix = "vpn-session:v1|"
+)
 
 func (a *Authenticator) newSession(leaf *x509.Certificate, fp, serial string) (Session, error) {
 	sid, err := newSessionID()
@@ -46,6 +50,13 @@ func (a *Authenticator) newSession(leaf *x509.Certificate, fp, serial string) (S
 
 func (a *Authenticator) sign(payload []byte) string {
 	mac := hmac.New(sha256.New, a.key)
+	// Куки VPN и обычного входа подписываем по-разному.
+	if a.cfg.VPN != nil {
+		mac.Write([]byte(vpnCookieMACPrefix))
+	}
+	if a.cfg.Sessions != nil {
+		mac.Write([]byte("managed-session:v1|"))
+	}
 	mac.Write(payload)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
@@ -64,6 +75,39 @@ func (a *Authenticator) encodeSession(s Session) (string, error) {
 const maxSessionToken = 8192
 
 func (a *Authenticator) decodeSession(token string) (Session, bool) {
+	s, ok, _ := a.checkSession(context.Background(), token)
+	return s, ok
+}
+
+func (a *Authenticator) checkSession(ctx context.Context, token string) (Session, bool, error) {
+	s, ok := a.parseSession(token)
+	if !ok {
+		return Session{}, false, nil
+	}
+	now := a.now()
+	var revoked bool
+	if store, ok := a.revocations.(ContextRevocationStore); ok {
+		var err error
+		revoked, err = store.IsRevokedContext(ctx, s.ID, now)
+		if err != nil {
+			return Session{}, false, err
+		}
+	} else {
+		revoked = a.revocations.IsRevoked(s.ID, now)
+	}
+	if revoked {
+		return Session{}, false, nil
+	}
+	if manager := a.Sessions(); manager != nil {
+		active, err := manager.Active(ctx, sessionRecord(s))
+		if err != nil || !active {
+			return Session{}, false, err
+		}
+	}
+	return s, true, nil
+}
+
+func (a *Authenticator) parseSession(token string) (Session, bool) {
 	if len(token) > maxSessionToken {
 		return Session{}, false
 	}
@@ -94,28 +138,65 @@ func (a *Authenticator) decodeSession(token string) (Session, bool) {
 	if s.CertNotBefore > 0 && now < s.CertNotBefore {
 		return Session{}, false
 	}
-	// Отозвана логаутом.
-	if a.revocations != nil && a.revocations.IsRevoked(s.ID, time.Unix(now, 0)) {
-		return Session{}, false
-	}
 	// Сертификат убрали из Allowed - сессия сразу мертва.
-	if _, ok := a.allowedFor(s.Fingerprint); !ok {
+	if _, ok := a.allowedFor(s.Fingerprint); len(a.allowed) != 0 && !ok {
 		return Session{}, false
 	}
 	return s, true
 }
 
-// SessionFromRequest читает сессию из куки запроса. Нет/битая/протухшая - false.
+// SessionFromRequest проверяет куку, VPN и токен. Если токен снят, сессия отзывается.
 func (a *Authenticator) SessionFromRequest(r *http.Request) (Session, bool) {
-	return a.sessionFromRequest(r)
+	s, _, ok, _ := a.sessionFromRequest(r)
+	return s, ok
 }
 
-func (a *Authenticator) sessionFromRequest(r *http.Request) (Session, bool) {
+func (a *Authenticator) cookieSession(r *http.Request) (Session, bool, error) {
 	c, err := r.Cookie(a.cfg.CookieName)
 	if err != nil || c.Value == "" {
-		return Session{}, false
+		return Session{}, false, nil
 	}
-	return a.decodeSession(c.Value)
+	return a.checkSession(r.Context(), c.Value)
+}
+
+func (a *Authenticator) sessionFromRequest(r *http.Request) (Session, Identity, bool, error) {
+	s, ok, err := a.cookieSession(r)
+	if !ok {
+		return Session{}, Identity{}, false, err
+	}
+	if a.cfg.VPN != nil {
+		id, err := a.resolveVPN(r)
+		if err != nil || id.binding() != s.VPNBinding || Fingerprint(id.Certificate) != s.Fingerprint {
+			return Session{}, Identity{}, false, nil
+		}
+	}
+	var user Identity
+	if a.cfg.Access != nil || a.cfg.Identity != nil || s.UserID != "" {
+		user, err = a.resolveUser(r.Context(), a.certificateInfoFromSession(s))
+		// Старую сессию нельзя передать другому сотруднику.
+		if err == nil && user.ID != s.UserID {
+			err = errAccessDenied
+		}
+	}
+	if err == nil {
+		err = a.checkPresence(r.Context(), s)
+	}
+	if err != nil {
+		if err == errTokenAbsent || err == errAccessDenied {
+			if revokeErr := a.revoke(r.Context(), s); revokeErr != nil {
+				return Session{}, Identity{}, false, revokeErr
+			}
+			reason := FailureTokenAbsent
+			if err == errAccessDenied {
+				reason = FailureAccessDenied
+			}
+			info := a.certificateInfoFromSession(s)
+			a.emit(Event{Action: ActionSessionRevoked, ClientIP: a.clientIP(r),
+				UserAgent: truncate(r.UserAgent(), maxUserAgentLen), Certificate: &info, Reason: string(reason)})
+		}
+		return Session{}, Identity{}, false, err
+	}
+	return s, user, true, nil
 }
 
 func (a *Authenticator) setSessionCookie(w http.ResponseWriter, s Session) {

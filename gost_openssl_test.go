@@ -80,7 +80,7 @@ func TestOpenSSLGOST2012Chain(t *testing.T) {
 	}
 
 	client := loadPEMCert(t, filepath.Join(dir, "leaf-client.pem"))
-	a := newTestAuth(t, testPKI{ca: ca, fp: Fingerprint(client)}, nil)
+	a := newTestAuth(t, testPKI{ca: ca, fp: Fingerprint(client)}, trustTestProxy)
 	r := newRouter(a)
 	if code, cn := gostLogin(t, a, r, client, nil, false); code != http.StatusSeeOther || cn != "client-2012" {
 		t.Fatalf("client 256 via TLS: code=%d cn=%q", code, cn)
@@ -145,7 +145,7 @@ func TestOpenSSLMixedChain(t *testing.T) {
 		t.Fatalf("gostRoots=%d, want 0", len(ca.gostRoots))
 	}
 	client := loadPEMCert(t, filepath.Join(dir, "leaf-client.pem"))
-	a := newTestAuth(t, testPKI{ca: ca, fp: Fingerprint(client)}, nil)
+	a := newTestAuth(t, testPKI{ca: ca, fp: Fingerprint(client)}, trustTestProxy)
 	r := newRouter(a)
 	if code, cn := gostLogin(t, a, r, client, nil, false); code != http.StatusSeeOther || cn != "client-mixed" {
 		t.Fatalf("mixed via TLS: code=%d cn=%q", code, cn)

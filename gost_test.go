@@ -395,7 +395,7 @@ func TestGOSTChainVerified(t *testing.T) {
 	if len(ca.gostRoots) != 1 || len(ca.gostIntermediates) != 1 {
 		t.Fatalf("gost CA pools: roots=%d inters=%d", len(ca.gostRoots), len(ca.gostIntermediates))
 	}
-	a := newTestAuth(t, testPKI{ca: ca, fp: p.leafFP}, nil)
+	a := newTestAuth(t, testPKI{ca: ca, fp: p.leafFP}, trustTestProxy)
 	r := newRouter(a)
 
 	if code, cn := gostLogin(t, a, r, p.leaf, nil, false); code != http.StatusSeeOther || cn != "gost-user" {
@@ -410,7 +410,7 @@ func TestGOSTChainVerified(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := newTestAuth(t, testPKI{ca: rootOnly, fp: p.leafFP}, nil)
+	b := newTestAuth(t, testPKI{ca: rootOnly, fp: p.leafFP}, trustTestProxy)
 	br := newRouter(b)
 	if code, _ := gostLogin(t, b, br, p.leaf, []*x509.Certificate{p.leaf, p.leafFromDER(t, p.interDER)}, false); code != http.StatusSeeOther {
 		t.Fatalf("GOST TLS intermediate: code=%d", code)
@@ -735,7 +735,7 @@ func TestMixedGOSTChain(t *testing.T) {
 	if len(ca.gostRoots) != 0 {
 		t.Fatalf("expected no pure GOST roots, got %d", len(ca.gostRoots))
 	}
-	a := newTestAuth(t, testPKI{ca: ca, fp: p.leafFP}, nil)
+	a := newTestAuth(t, testPKI{ca: ca, fp: p.leafFP}, trustTestProxy)
 	if code, cn := gostLogin(t, a, newRouter(a), p.leaf, nil, false); code != http.StatusSeeOther || cn != "mixed-user" {
 		t.Fatalf("mixed chain: code=%d cn=%q", code, cn)
 	}
