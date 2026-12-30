@@ -38,3 +38,23 @@ jobs:
           cache: true
       - run: go mod tidy
       - run: git diff --exit-code go.mod go.sum
+
+  gostengine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          cache: true
+      - run: sudo apt-get update && sudo apt-get install -y cmake gcc libssl-dev
+      - run: |
+          git clone --depth 1 --branch v3.0.3 --recurse-submodules --shallow-submodules https://github.com/gost-engine/engine /tmp/gost-engine
+          cmake -S /tmp/gost-engine -B /tmp/gost-engine/build -DOPENSSL_ROOT_DIR=/usr -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build /tmp/gost-engine/build -j"$(nproc)"
+      - run: find /tmp/gost-engine/build -name 'gost*.so' -o -name 'gost*.so.*'
+      - run: go mod download
+      - run: |
+          GOST_SO="$(find /tmp/gost-engine/build -name 'gost.so' -o -name 'gost.so.*' | head -n 1)"
+          echo "GOST_SO=$GOST_SO"
+          GOST_ENGINE="$GOST_SO" CERTGATE_REQUIRE_GOSTENGINE=1 go test -tags gostengine -v ./...
