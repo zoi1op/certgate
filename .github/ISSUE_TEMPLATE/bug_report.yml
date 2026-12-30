@@ -1,0 +1,72 @@
+name: Bug report
+description: Something broke or behaves wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you expect and what did you get?
+      placeholder: Login with a valid cert returns 403 instead of 303...
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Steps, config snippet (no secrets!), or a small Go test / curl command.
+      render: go
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: certgate version
+      placeholder: v0.1.0 or commit hash
+    validations:
+      required: true
+
+  - type: input
+    id: go
+    attributes:
+      label: Go version and OS
+      placeholder: go1.26.0 windows/amd64
+    validations:
+      required: true
+
+  - type: dropdown
+    id: token
+    attributes:
+      label: Token / certificate
+      options:
+        - Not token related
+        - JaCarta PKI
+        - JaCarta PKI/BIO or SecurBIO (biometric)
+        - JaCarta-2 ГОСТ / PKI/ГОСТ / SE
+        - JaCarta-3
+        - OpenVPN / corporate CA cert
+        - Other
+    validations:
+      required: false
+
+  - type: dropdown
+    id: setup
+    attributes:
+      label: How is the cert delivered
+      options:
+        - Direct TLS
+        - Reverse proxy header (Caddy / nginx / other)
+        - Not sure
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: FailureHandler output, audit event, proxy config. Remove fingerprints if you care.
+      render: text
+    validations:
+      required: false
