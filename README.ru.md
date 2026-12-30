@@ -126,6 +126,8 @@ RSA и ECDSA сертификаты (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОС
 - Детали ошибок остаются в `Failure.Err` и аудите, клиенту не уходят.
 - `SecureHeaders()` — необязательная Gin-мидлварь с `no-store`, `nosniff`, `DENY`, `no-referrer`.
 
+Нашёл уязвимость? См. [SECURITY.md](SECURITY.md).
+
 ## Конфиг
 
 | Поле | Дефолт | |

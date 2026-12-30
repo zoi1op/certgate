@@ -126,6 +126,8 @@ One thing to keep in mind: OpenVPN with GOST keys (CryptoPro/OpenSSL GOST engine
 - Raw error details stay in `Failure.Err` / audit events, never in the client response.
 - `SecureHeaders()` is an optional Gin middleware with `no-store`, `nosniff`, `DENY`, `no-referrer`.
 
+Found a bug? See [SECURITY.md](SECURITY.md).
+
 ## Config
 
 | Field | Default | |
