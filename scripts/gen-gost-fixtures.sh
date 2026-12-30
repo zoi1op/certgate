@@ -90,18 +90,18 @@ gen_gost_key() { # algo out
 }
 
 gost_req() { # key out csr md
-	"$OPENSSL" req "${ENG[@]}" -new -key "$1" -md "$4" -subj "/CN=$2" -out "$3"
+	"$OPENSSL" req "${ENG[@]}" -new -key "$1" -"$4" -subj "/CN=$2" -out "$3"
 }
 
 gost_sign() { # csr ca cert ca key out serial days md ext
 	"$OPENSSL" x509 "${ENG[@]}" -req -in "$1" -CA "$2" -CAkey "$3" \
-		-set_serial "$4" -days "$5" -md "$6" -extfile "$7" -out "$8"
+		-set_serial "$4" -days "$5" -"$6" -extfile "$7" -out "$8"
 }
 
 # --- ГОСТ 2012: корень 512 -> промежуточный 256 -> листья 256/512 ---
 D="$OUT/2012"
 gen_gost_key gost2012_512 "$D/root.key"
-"$OPENSSL" req "${ENG[@]}" -new -x509 -key "$D/root.key" -md md_gost12_512 \
+"$OPENSSL" req "${ENG[@]}" -new -x509 -key "$D/root.key" -md_gost12_512 \
 	-subj "/CN=certgate OpenSSL Root 512" -days 3650 \
 	-addext "basicConstraints=critical,CA:TRUE,pathlen:2" \
 	-addext "keyUsage=critical,keyCertSign,cRLSign" \
