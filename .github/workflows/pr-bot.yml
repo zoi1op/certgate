@@ -1,0 +1,114 @@
+name: pr-bot
+
+# Запускается после ci.yml, поэтому комментировать и ревьюить может даже
+# PR из форка и от dependabot (у обычного pull_request токен только на чтение).
+on:
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  actions: read
+
+jobs:
+  verdict:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check and comment verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          AUTHOR: ${{ github.event.workflow_run.pull_requests[0].user.login }}
+        run: |
+          set -euo pipefail
+
+          PR="${{ github.event.workflow_run.pull_requests[0].number }}"
+          if [ -z "$PR" ] || [ "$PR" = "null" ]; then
+            PR=$(gh api "repos/$GH_REPO/commits/$HEAD_SHA/pulls" --jq '.[0].number // empty')
+          fi
+          if [ -z "$PR" ]; then
+            echo "no pull request for this run"
+            exit 0
+          fi
+          if [ -z "$AUTHOR" ] || [ "$AUTHOR" = "null" ]; then
+            AUTHOR=$(gh pr view "$PR" --json author --jq .author.login)
+          fi
+
+          JOBS=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | "- **\(.name)** - " + (if .conclusion == "success" then "PASS" elif .conclusion == "skipped" then "SKIP" else "FAIL (" + (.conclusion // .status) + ")" end)')
+
+          FAILED=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "- **\(.name)**: " + ((([.steps[]? | select(.conclusion == "failure") | .name] | join(", ")) // "") | if . == "" then "job failed" else . end)')
+
+          MARKER="<!-- certgate-pr-bot -->"
+          if [ "$CONCLUSION" = "success" ]; then
+            TITLE="PASS"
+            ICON="white_check_mark"
+            COLOR="1f883d"
+            LABEL="bot: pass"
+            OTHER="bot: fail"
+          else
+            TITLE="FAIL"
+            ICON="x"
+            COLOR="cf222e"
+            LABEL="bot: fail"
+            OTHER="bot: pass"
+          fi
+
+          {
+            echo "$MARKER"
+            echo "## PR bot: $TITLE"
+            echo ""
+            echo ":${ICON}: CI for \`$HEAD_SHA\` finished with **$CONCLUSION**."
+            echo ""
+            if [ -n "$JOBS" ]; then
+              echo "| job | result |"
+              echo "|---|---|"
+              echo "$JOBS" | sed 's/^- \*\*\(.*\)\*\* - /\1 | /'
+            fi
+            if [ "$CONCLUSION" != "success" ] && [ -n "$FAILED" ]; then
+              echo ""
+              echo "Failed steps:"
+              echo ""
+              echo "$FAILED"
+            fi
+            echo ""
+            echo "[Full run]($RUN_URL)"
+          } > verdict.md
+
+          CID=$(gh api --paginate "repos/$GH_REPO/issues/$PR/comments?per_page=100" \
+            | jq -r --arg m "$MARKER" '.[] | select(.user.login == "github-actions[bot]" and (.body | contains($m))) | .id' \
+            | tail -n1)
+
+          if [ -n "$CID" ]; then
+            gh api -X PATCH "repos/$GH_REPO/issues/comments/$CID" -F body=@verdict.md >/dev/null
+          else
+            gh api -X POST "repos/$GH_REPO/issues/$PR/comments" -F body=@verdict.md >/dev/null
+          fi
+
+          if [ "$CONCLUSION" = "success" ]; then
+            gh label create "$LABEL" --color "$COLOR" --description "CI passed" --force >/dev/null 2>&1 || true
+            gh label create "$OTHER" --color "cf222e" --description "CI failed" --force >/dev/null 2>&1 || true
+            gh pr edit "$PR" --add-label "$LABEL" --remove-label "$OTHER" >/dev/null 2>&1 || true
+          else
+            gh label create "$LABEL" --color "$COLOR" --description "CI failed" --force >/dev/null 2>&1 || true
+            gh label create "$OTHER" --color "1f883d" --description "CI passed" --force >/dev/null 2>&1 || true
+            gh pr edit "$PR" --add-label "$LABEL" --remove-label "$OTHER" >/dev/null 2>&1 || true
+          fi
+
+          # Зелёный PR от dependabot бот аппрувит сам (один раз на коммит).
+          if [ "$CONCLUSION" = "success" ] && [ "$AUTHOR" = "dependabot[bot]" ]; then
+            APPROVED=$(gh api --paginate "repos/$GH_REPO/pulls/$PR/reviews?per_page=100" \
+              | jq -r --arg sha "$HEAD_SHA" '[.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED" and .commit_id == $sha)] | length')
+            if [ "$APPROVED" = "0" ]; then
+              gh pr review "$PR" --approve --body "CI is green ($HEAD_SHA) - approved by certgate pr-bot." || true
+            fi
+          fi
