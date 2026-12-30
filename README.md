@@ -193,7 +193,7 @@ CERTGATE_REQUIRE_GOSTENGINE=1 GOST_ENGINE=/path/to/gost.so go test -tags gosteng
 scripts/gen-gost-fixtures.sh /tmp/gost-fixtures                                   # just generate certs
 ```
 
-Commit fixtures from `go-gostcrypto` and RFC 4491 live in `testdata/gostcrypto` and run in the normal test run. CI builds gost-engine v3.0.3 and runs the `gostengine` job.
+Commit fixtures from `go-gostcrypto` and RFC 4491 live in `testdata/gostcrypto` and run in the normal test run. CI builds gost-engine v3.0.5 and runs the `gostengine` job.
 
 ## License
 

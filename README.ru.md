@@ -193,7 +193,7 @@ CERTGATE_REQUIRE_GOSTENGINE=1 GOST_ENGINE=/path/to/gost.so go test -tags gosteng
 scripts/gen-gost-fixtures.sh /tmp/gost-fixtures                                          # просто сгенерить серты
 ```
 
-Готовые фикстуры из `go-gostcrypto` и RFC 4491 лежат в `testdata/gostcrypto` и гоняются в обычном прогоне. В CI собирается gost-engine v3.0.3 и запускается job `gostengine`.
+Готовые фикстуры из `go-gostcrypto` и RFC 4491 лежат в `testdata/gostcrypto` и гоняются в обычном прогоне. В CI собирается gost-engine v3.0.5 и запускается job `gostengine`.
 
 ## Лицензия
 
