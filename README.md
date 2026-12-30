@@ -178,6 +178,23 @@ Found a bug? See [SECURITY.md](SECURITY.md).
 | `SuccessHandler` | `303` to `next` | |
 | `OnEvent` | - | audit hook |
 
+## Testing
+
+```sh
+go test ./...            # regular tests, no external tools
+go test -race ./...
+```
+
+GOST tests on freshly generated certificates (OpenSSL 3 + [gost-engine](https://github.com/gost-engine/engine)) are behind the `gostengine` build tag:
+
+```sh
+GOST_ENGINE=/path/to/gost.so go test -tags gostengine ./...
+CERTGATE_REQUIRE_GOSTENGINE=1 GOST_ENGINE=/path/to/gost.so go test -tags gostengine ./... # fail instead of skip
+scripts/gen-gost-fixtures.sh /tmp/gost-fixtures                                   # just generate certs
+```
+
+Commit fixtures from `go-gostcrypto` and RFC 4491 live in `testdata/gostcrypto` and run in the normal test run. CI builds gost-engine v3.0.3 and runs the `gostengine` job.
+
 ## License
 
 [MIT](LICENSE)

@@ -178,6 +178,23 @@ auth, _ := certgate.New(certgate.Config{
 | `SuccessHandler` | `303` на `next` | |
 | `OnEvent` | - | аудит |
 
+## Тесты
+
+```sh
+go test ./...            # обычные тесты, внешние тулзы не нужны
+go test -race ./...
+```
+
+ГОСТ-тесты на свежесгенерированных сертификатах (OpenSSL 3 + [gost-engine](https://github.com/gost-engine/engine)) - под тегом `gostengine`:
+
+```sh
+GOST_ENGINE=/path/to/gost.so go test -tags gostengine ./...
+CERTGATE_REQUIRE_GOSTENGINE=1 GOST_ENGINE=/path/to/gost.so go test -tags gostengine ./... # падать вместо скипа
+scripts/gen-gost-fixtures.sh /tmp/gost-fixtures                                          # просто сгенерить серты
+```
+
+Готовые фикстуры из `go-gostcrypto` и RFC 4491 лежат в `testdata/gostcrypto` и гоняются в обычном прогоне. В CI собирается gost-engine v3.0.3 и запускается job `gostengine`.
+
 ## Лицензия
 
 [MIT](LICENSE)
