@@ -1,9 +1,13 @@
 package certgate
 
 import (
+	"crypto"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
@@ -41,7 +45,12 @@ type gostCertSpec struct {
 	// подпись делает другой ключ (CA)
 	signerPriv     []byte
 	signerCurveOID asn1.ObjectIdentifier
+
+	// непустой rsaKey - подпись RSA-SHA256 (для смешанных цепочек)
+	rsaKey *rsa.PrivateKey
 }
+
+var oidSHA256WithRSA = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}
 
 type gostAlgID struct {
 	Algorithm  asn1.ObjectIdentifier
@@ -187,7 +196,11 @@ func buildGOSTCert(spec gostCertSpec) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	sigAlgRaw, err := asn1.Marshal(struct{ Algorithm asn1.ObjectIdentifier }{spec.sigAlgoOID})
+	sigAlgRaw, err := asn1.Marshal(gostAlgID{Algorithm: spec.sigAlgoOID})
+	if spec.rsaKey != nil {
+		// RSA AlgorithmIdentifier обычно с NULL-параметрами.
+		sigAlgRaw, err = asn1.Marshal(gostAlgID{Algorithm: spec.sigAlgoOID, Parameters: asn1.RawValue{FullBytes: []byte{0x05, 0x00}}})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -208,23 +221,32 @@ func buildGOSTCert(spec gostCertSpec) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	digest, err := gostHashForSign(spec.sigAlgo, tbs)
-	if err != nil {
-		return nil, err
-	}
-	signPriv := spec.priv
-	signCurveOID := spec.curveOID
-	if spec.signerPriv != nil {
-		signPriv = spec.signerPriv
-		signCurveOID = spec.signerCurveOID
-	}
-	curve, err := gost.CurveByOID(signCurveOID)
-	if err != nil {
-		return nil, err
-	}
-	sig, err := gost.SignDigestOnCurve(curve, signPriv, digest, rand.Reader)
-	if err != nil {
-		return nil, err
+	var sig []byte
+	if spec.rsaKey != nil {
+		sum := sha256.Sum256(tbs)
+		sig, err = rsa.SignPKCS1v15(rand.Reader, spec.rsaKey, crypto.SHA256, sum[:])
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		digest, err := gostHashForSign(spec.sigAlgo, tbs)
+		if err != nil {
+			return nil, err
+		}
+		signPriv := spec.priv
+		signCurveOID := spec.curveOID
+		if spec.signerPriv != nil {
+			signPriv = spec.signerPriv
+			signCurveOID = spec.signerCurveOID
+		}
+		curve, err := gost.CurveByOID(signCurveOID)
+		if err != nil {
+			return nil, err
+		}
+		sig, err = gost.SignDigestOnCurve(curve, signPriv, digest, rand.Reader)
+		if err != nil {
+			return nil, err
+		}
 	}
 	sigDER, err := asn1.Marshal(asn1.BitString{Bytes: sig, BitLength: len(sig) * 8})
 	if err != nil {
@@ -539,5 +561,147 @@ func TestMixedBundleStillWorks(t *testing.T) {
 	}
 	if code, cn := gostLogin(t, a, r, g.leaf, nil, false); code != http.StatusSeeOther || cn != "gost-user" {
 		t.Fatalf("gost in mixed bundle: code=%d cn=%q", code, cn)
+	}
+}
+
+type mixedGOSTPKI struct {
+	caPEM    []byte
+	rootPEM  []byte
+	interDER []byte
+	leaf     *x509.Certificate
+	leafFP   string
+}
+
+// newMixedGOSTPKI: RSA-корень -> ГОСТ-промежуточный (подписан RSA) -> ГОСТ-лист.
+func newMixedGOSTPKI(t *testing.T, cn string, eku []asn1.ObjectIdentifier) mixedGOSTPKI {
+	t.Helper()
+	now := time.Now()
+	rootKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(100),
+		Subject:               pkix.Name{CommonName: "Mixed RSA Root"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(48 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER})
+
+	interKey := newGOSTKey(t, 256)
+	interDER, err := buildGOSTCert(gostCertSpec{
+		cn: "Mixed GOST Inter", issuerCN: "Mixed RSA Root", serial: 101,
+		notBefore: now.Add(-time.Hour), notAfter: now.Add(48 * time.Hour), isCA: true,
+		curveOID: interKey.curveOID, pubKeyOID: interKey.pubKeyOID,
+		sigAlgoOID: oidSHA256WithRSA, priv: interKey.priv, pub: interKey.pub,
+		rsaKey: rootKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey := newGOSTKey(t, 256)
+	leafDER, err := buildGOSTCert(gostCertSpec{
+		cn: cn, issuerCN: "Mixed GOST Inter", serial: 102,
+		notBefore: now.Add(-time.Hour), notAfter: now.Add(24 * time.Hour),
+		ekuOIDs: eku, curveOID: leafKey.curveOID, pubKeyOID: leafKey.pubKeyOID,
+		sigAlgoOID: interKey.sigAlgoOID, sigAlgo: interKey.algo,
+		priv: leafKey.priv, pub: leafKey.pub,
+		signerPriv: interKey.priv, signerCurveOID: interKey.curveOID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: interDER})
+	caPEM := append(append([]byte{}, rootPEM...), interPEM...)
+	return mixedGOSTPKI{
+		caPEM: caPEM, rootPEM: rootPEM, interDER: interDER,
+		leaf: leaf, leafFP: Fingerprint(leaf),
+	}
+}
+
+func TestMixedGOSTChain(t *testing.T) {
+	p := newMixedGOSTPKI(t, "mixed-user", []asn1.ObjectIdentifier{oidClientAuth})
+	ca, err := ParseCA(p.caPEM)
+	if err != nil {
+		t.Fatalf("ParseCA: %v", err)
+	}
+	if len(ca.gostRoots) != 0 {
+		t.Fatalf("expected no pure GOST roots, got %d", len(ca.gostRoots))
+	}
+	a := newTestAuth(t, testPKI{ca: ca, fp: p.leafFP}, nil)
+	if code, cn := gostLogin(t, a, newRouter(a), p.leaf, nil, false); code != http.StatusSeeOther || cn != "mixed-user" {
+		t.Fatalf("mixed chain: code=%d cn=%q", code, cn)
+	}
+	if code, cn := gostLogin(t, a, newRouter(a), p.leaf, nil, true); code != http.StatusSeeOther || cn != "mixed-user" {
+		t.Fatalf("mixed chain via proxy: code=%d cn=%q", code, cn)
+	}
+
+	// Промежуточный приходит только в TLS-цепочке.
+	rootOnly, err := ParseCA(p.rootPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inter, err := x509.ParseCertificate(p.interDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := newTestAuth(t, testPKI{ca: rootOnly, fp: p.leafFP}, nil)
+	if code, _ := gostLogin(t, b, newRouter(b), p.leaf, []*x509.Certificate{p.leaf, inter}, false); code != http.StatusSeeOther {
+		t.Fatalf("mixed chain with TLS intermediate: code=%d", code)
+	}
+	// Промежуточного нет ни в бандле, ни в TLS. ГОСТ-корня в бандле тоже нет,
+	// поэтому остаётся старый фолбэк по пину.
+	if code, _ := gostLogin(t, b, newRouter(b), p.leaf, nil, false); code != http.StatusSeeOther {
+		t.Fatalf("mixed chain without intermediate: code=%d", code)
+	}
+	// Без пина тот же лист не пускаем.
+	noPin := newTestAuth(t, testPKI{ca: rootOnly, fp: Fingerprint(rootOnly.rootCerts[0])}, nil)
+	if code, _ := gostLogin(t, noPin, newRouter(noPin), p.leaf, nil, false); code != http.StatusForbidden {
+		t.Fatalf("mixed chain without pin: code=%d", code)
+	}
+
+	// Битый промежуточный (подпись CA) - отказ, хотя лист по-прежнему в Allowed.
+	badInterDER := append([]byte(nil), p.interDER...)
+	badInterDER[len(badInterDER)-1] ^= 0x01
+	badCA, err := ParseCA(append(append([]byte{}, p.rootPEM...), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: badInterDER})...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newTestAuth(t, testPKI{ca: badCA, fp: p.leafFP}, nil)
+	if code, _ := gostLogin(t, c, newRouter(c), p.leaf, nil, false); code != http.StatusForbidden {
+		t.Fatalf("tampered intermediate accepted: code=%d", code)
+	}
+
+	// Чужой RSA-корень с тем же CN.
+	other := newMixedGOSTPKI(t, "other-user", []asn1.ObjectIdentifier{oidClientAuth})
+	otherRootCA, err := ParseCA(append(append([]byte{}, other.rootPEM...), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.interDER})...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newTestAuth(t, testPKI{ca: otherRootCA, fp: p.leafFP}, nil)
+	if code, _ := gostLogin(t, d, newRouter(d), p.leaf, nil, false); code != http.StatusForbidden {
+		t.Fatalf("wrong RSA root accepted: code=%d", code)
+	}
+
+	// EKU только serverAuth - не пускаем.
+	e := newMixedGOSTPKI(t, "server-only", []asn1.ObjectIdentifier{oidServerAuth})
+	ec, err := ParseCA(e.caPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ea := newTestAuth(t, testPKI{ca: ec, fp: e.leafFP}, nil)
+	if code, _ := gostLogin(t, ea, newRouter(ea), e.leaf, nil, false); code != http.StatusForbidden {
+		t.Fatalf("mixed serverAuth-only accepted: code=%d", code)
 	}
 }

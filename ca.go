@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	gost "github.com/tarantool/go-gostcrypto"
 	"github.com/tarantool/go-gostcrypto/x509gost"
 )
 
@@ -26,6 +27,7 @@ type CA struct {
 	roots             *x509.CertPool
 	intermediates     *x509.CertPool
 	certs             []*x509.Certificate
+	rootCerts         []*x509.Certificate
 	gostRoots         []*x509gost.Certificate
 	gostIntermediates []*x509gost.Certificate
 }
@@ -54,6 +56,7 @@ func ParseCA(pemBytes []byte) (*CA, error) {
 	roots := x509.NewCertPool()
 	intermediates := x509.NewCertPool()
 	var certs []*x509.Certificate
+	var rootCerts []*x509.Certificate
 	var gostRoots, gostIntermediates []*x509gost.Certificate
 	rootCount := 0
 	rest := pemBytes
@@ -70,7 +73,9 @@ func ParseCA(pemBytes []byte) (*CA, error) {
 		if err != nil {
 			return nil, fmt.Errorf("certgate: parse CA certificate: %w", err)
 		}
-		if !cert.IsCA {
+		// Старые ГОСТ-корни (например из RFC 4491) бывают без BasicConstraints,
+		// поэтому ругаемся только на явное CA:FALSE.
+		if cert.BasicConstraintsValid && !cert.IsCA {
 			return nil, errors.New("certgate: CA bundle contains a non-CA certificate")
 		}
 		certs = append(certs, cert)
@@ -82,6 +87,7 @@ func ParseCA(pemBytes []byte) (*CA, error) {
 		isRoot := selfIssued && (sigErr == nil || isUnsupportedAlg(sigErr))
 		if isRoot {
 			roots.AddCert(cert)
+			rootCerts = append(rootCerts, cert)
 			rootCount++
 		} else {
 			intermediates.AddCert(cert)
@@ -102,6 +108,7 @@ func ParseCA(pemBytes []byte) (*CA, error) {
 		roots:             roots,
 		intermediates:     intermediates,
 		certs:             certs,
+		rootCerts:         rootCerts,
 		gostRoots:         gostRoots,
 		gostIntermediates: gostIntermediates,
 	}, nil
@@ -246,7 +253,25 @@ func (a *Authenticator) verifyChain(r *http.Request, leaf *x509.Certificate) err
 		return a.cfg.VerifyChain(leaf, a.cfg.CA.certs)
 	}
 	if handled, err := a.verifyGOST(leaf, r, now); handled {
-		return err
+		if err == nil {
+			return nil
+		}
+		// x509gost не умеет смешанные цепочки (ГОСТ-лист под не-ГОСТ корнем)
+		// и ничего не знает про ГОСТ-корень с не-ГОСТ подписью. Собираем
+		// такую цепочку сами: каждое звено проверяем своим алгоритмом.
+		if errors.Is(err, errGOSTMixedChain) || errors.Is(err, errGOSTNoRoots) {
+			found, merr := a.verifyMixedGOSTChain(leaf, r, now)
+			if merr == nil && (found || errors.Is(err, errGOSTMixedChain)) {
+				return nil
+			}
+			if errors.Is(err, errGOSTMixedChain) || found {
+				return fmt.Errorf("certgate: GOST chain verification failed: %w", merr)
+			}
+			// ГОСТ-корня в бандле нет и выпускающего не нашли - старый фолбэк
+			// по пину и срокам (ниже).
+		} else {
+			return err
+		}
 	}
 	inter := a.cfg.CA.intermediates.Clone()
 	if r.TLS != nil {
@@ -270,6 +295,11 @@ func (a *Authenticator) verifyChain(r *http.Request, leaf *x509.Certificate) err
 	return err
 }
 
+var (
+	errGOSTMixedChain = errors.New("certgate: mixed GOST/non-GOST chain")
+	errGOSTNoRoots    = errors.New("certgate: CA bundle has no GOST root")
+)
+
 func (a *Authenticator) verifyGOST(leaf *x509.Certificate, r *http.Request, now time.Time) (bool, error) {
 	g, err := x509gost.ParseCertificate(leaf.Raw)
 	if err != nil || !g.IsGOST {
@@ -277,8 +307,7 @@ func (a *Authenticator) verifyGOST(leaf *x509.Certificate, r *http.Request, now 
 	}
 	roots := a.cfg.CA.gostRoots
 	if len(roots) == 0 {
-		// В бандле нет ГОСТ-корней - пусть решает фолбэк по пину и срокам.
-		return false, nil
+		return true, errGOSTNoRoots
 	}
 	inters := append([]*x509gost.Certificate(nil), a.cfg.CA.gostIntermediates...)
 	if r.TLS != nil {
@@ -299,11 +328,175 @@ func (a *Authenticator) verifyGOST(leaf *x509.Certificate, r *http.Request, now 
 		KeyUsages:         []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}); err != nil {
 		if strings.Contains(err.Error(), "mixed chain") {
-			return false, nil
+			return true, fmt.Errorf("%w: %v", errGOSTMixedChain, err)
 		}
 		return true, fmt.Errorf("certgate: GOST chain verification failed: %w", err)
 	}
 	return true, nil
+}
+
+// chainCert - сертификат цепочки в двух разборах: обычном и ГОСТ.
+type chainCert struct {
+	std  *x509.Certificate
+	gost *x509gost.Certificate
+}
+
+func newChainCert(c *x509.Certificate) chainCert {
+	cc := chainCert{std: c}
+	if g, err := x509gost.ParseCertificate(c.Raw); err == nil {
+		cc.gost = g
+	}
+	return cc
+}
+
+// verifyMixedGOSTChain проверяет ГОСТ-лист по цепочке, где звенья могут быть
+// как ГОСТ, так и RSA/ECDSA (x509gost такие не умеет). found=true, если
+// выпускающий сертификат вообще нашёлся в бандле/TLS; err!=nil - цепочка
+// нашлась, но не сошлась.
+func (a *Authenticator) verifyMixedGOSTChain(leaf *x509.Certificate, r *http.Request, now time.Time) (bool, error) {
+	if !leafAllowsClientAuth(leaf) {
+		return true, errors.New("certgate: certificate EKU does not allow clientAuth")
+	}
+	seen := map[string]bool{string(leaf.Raw): true}
+	var cands []chainCert
+	add := func(c *x509.Certificate) {
+		if c == nil || len(c.Raw) == 0 || seen[string(c.Raw)] {
+			return
+		}
+		seen[string(c.Raw)] = true
+		cands = append(cands, newChainCert(c))
+	}
+	for _, c := range a.cfg.CA.certs {
+		add(c)
+	}
+	if r.TLS != nil {
+		for _, c := range r.TLS.PeerCertificates {
+			add(c)
+		}
+	}
+	roots := make(map[string]bool, len(a.cfg.CA.rootCerts))
+	for _, c := range a.cfg.CA.rootCerts {
+		roots[string(c.Raw)] = true
+	}
+	attempted := false
+	err := a.walkGOSTChain(newChainCert(leaf), cands, roots, now, 0, map[string]bool{string(leaf.Raw): true}, &attempted)
+	if err != nil {
+		return attempted, err
+	}
+	return true, nil
+}
+
+func (a *Authenticator) walkGOSTChain(child chainCert, cands []chainCert, roots map[string]bool, now time.Time, depth int, path map[string]bool, attempted *bool) error {
+	if depth > 10 {
+		return errors.New("certgate: GOST chain is too long")
+	}
+	var firstErr error
+	for _, parent := range cands {
+		if path[string(parent.std.Raw)] || !issuerMatches(parent.std, child.std) {
+			continue
+		}
+		*attempted = true
+		if err := verifyChainLink(child, parent, now, depth); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if roots[string(parent.std.Raw)] {
+			return nil
+		}
+		path[string(parent.std.Raw)] = true
+		err := a.walkGOSTChain(parent, cands, roots, now, depth+1, path, attempted)
+		delete(path, string(parent.std.Raw))
+		if err == nil {
+			return nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return errors.New("certgate: no valid issuer found for GOST certificate")
+}
+
+// issuerMatches сравнивает издателя и субъект: сначала по сырому DER, как
+// делает x509gost, а если строки закодированы по-разному (PrintableString vs
+// UTF8String) - по разобранным именам.
+func issuerMatches(parent, child *x509.Certificate) bool {
+	if bytes.Equal(parent.RawSubject, child.RawIssuer) {
+		return true
+	}
+	if len(parent.Subject.String()) == 0 {
+		return false
+	}
+	return parent.Subject.String() == child.Issuer.String()
+}
+
+func verifyChainLink(child, parent chainCert, now time.Time, depth int) error {
+	if now.Before(parent.std.NotBefore) || now.After(parent.std.NotAfter) {
+		return errors.New("certgate: issuer certificate is not valid at the current time")
+	}
+	if parent.std.BasicConstraintsValid && !parent.std.IsCA {
+		return errors.New("certgate: issuer is not a CA")
+	}
+	if parent.std.KeyUsage != 0 && parent.std.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return errors.New("certgate: issuer key cannot sign certificates")
+	}
+	if parent.std.MaxPathLenZero && depth > 0 {
+		return errors.New("certgate: path length constraint exceeded")
+	}
+	if parent.std.MaxPathLen > 0 && depth > parent.std.MaxPathLen {
+		return errors.New("certgate: path length constraint exceeded")
+	}
+	if child.gost != nil && child.gost.IsGOST {
+		if parent.gost == nil || !parent.gost.HasGOSTPubKey {
+			return errors.New("certgate: GOST-signed certificate has non-GOST issuer key")
+		}
+		digest, err := gostDigestFor(child.gost.SigGOSTAlgo, child.std.RawTBSCertificate)
+		if err != nil {
+			return err
+		}
+		pub := parent.gost.GOSTPublicKey()
+		if pub == nil || !x509gost.VerifyDigest(pub, digest, child.std.Signature) {
+			return errors.New("certgate: GOST signature verification failed")
+		}
+		return nil
+	}
+	return child.std.CheckSignatureFrom(parent.std)
+}
+
+func gostDigestFor(algo x509gost.GOSTAlgorithm, data []byte) ([]byte, error) {
+	var h interface {
+		Write([]byte) (int, error)
+		Sum([]byte) []byte
+	}
+	switch algo {
+	case x509gost.AlgoR341001:
+		h = gost.NewGOSTR341194CryptoProHash()
+	case x509gost.AlgoR341012_256:
+		h = gost.NewStreebog256Hash()
+	case x509gost.AlgoR341012_512:
+		h = gost.NewStreebog512Hash()
+	default:
+		return nil, fmt.Errorf("certgate: unknown GOST signature algorithm %d", int(algo))
+	}
+	_, _ = h.Write(data)
+	return h.Sum(nil), nil
+}
+
+// leafAllowsClientAuth повторяет логику stdlib/x509gost для EKU листа.
+func leafAllowsClientAuth(leaf *x509.Certificate) bool {
+	if len(leaf.ExtKeyUsage) == 0 && len(leaf.UnknownExtKeyUsage) == 0 {
+		return true
+	}
+	for _, u := range leaf.ExtKeyUsage {
+		if u == x509.ExtKeyUsageAny || u == x509.ExtKeyUsageClientAuth {
+			return true
+		}
+	}
+	return false
 }
 
 func isUnsupportedAlg(err error) bool {
