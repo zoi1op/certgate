@@ -108,6 +108,12 @@ RSA and ECDSA certificates (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) ar
 
 Works in Chrome/Edge on Windows with JaCarta CSP or CryptoPro CSP, and on Linux/macOS through p11-kit/OpenSC (tokens are CCID, no driver needed). The cert needs `clientAuth` EKU.
 
+## OpenVPN and corporate VPN
+
+If your company already hands out JaCarta tokens for OpenVPN, the same certificate works for web login — no extra token setup. Either add the OpenVPN CA (e.g. `ca.crt`) to the CA bundle and pin the user's leaf fingerprint, or reuse the same corporate CA. Multiple roots/intermediates in one PEM bundle are fine. For OpenVPN certificates without an EKU, Go treats them as valid for `clientAuth`; if an EKU is present it must include `clientAuth`.
+
+One thing to keep in mind: OpenVPN with GOST keys (CryptoPro/OpenSSL GOST engine) produces GOST certificates — see the note above. RSA/ECDSA OpenVPN certificates verify as usual. The certificate CN is available in `Session.CommonName` for mapping to a username.
+
 ## Security
 
 - Session cookie is HMAC-SHA256 signed, `HttpOnly`, `Secure`, `SameSite=Lax`; TTL ≤ 12h and never longer than the cert.
