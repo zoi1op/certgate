@@ -16,13 +16,18 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/tarantool/go-gostcrypto/x509gost"
 )
 
 // CA - разобранный бандл CA: самоподписанные корни + промежуточные.
+// gostRoots/gostIntermediates - те же CA в разборе x509gost, для ГОСТ-цепочек.
 type CA struct {
-	roots         *x509.CertPool
-	intermediates *x509.CertPool
-	certs         []*x509.Certificate
+	roots             *x509.CertPool
+	intermediates     *x509.CertPool
+	certs             []*x509.Certificate
+	gostRoots         []*x509gost.Certificate
+	gostIntermediates []*x509gost.Certificate
 }
 
 // LoadCAFile читает PEM с корнем и промежуточными CA, которые выдают клиентские сертификаты.
@@ -49,6 +54,7 @@ func ParseCA(pemBytes []byte) (*CA, error) {
 	roots := x509.NewCertPool()
 	intermediates := x509.NewCertPool()
 	var certs []*x509.Certificate
+	var gostRoots, gostIntermediates []*x509gost.Certificate
 	rootCount := 0
 	rest := pemBytes
 	for {
@@ -73,17 +79,32 @@ func ParseCA(pemBytes []byte) (*CA, error) {
 		// не самовыпущенные, поэтому уходят в промежуточные.
 		selfIssued := bytes.Equal(cert.RawSubject, cert.RawIssuer)
 		sigErr := cert.CheckSignatureFrom(cert)
-		if selfIssued && (sigErr == nil || isUnsupportedAlg(sigErr)) {
+		isRoot := selfIssued && (sigErr == nil || isUnsupportedAlg(sigErr))
+		if isRoot {
 			roots.AddCert(cert)
 			rootCount++
 		} else {
 			intermediates.AddCert(cert)
 		}
+		// ГОСТ-подписи в этой же сборке проверяет x509gost.
+		if g, gerr := x509gost.ParseCertificate(cert.Raw); gerr == nil && g.IsGOST {
+			if isRoot {
+				gostRoots = append(gostRoots, g)
+			} else {
+				gostIntermediates = append(gostIntermediates, g)
+			}
+		}
 	}
 	if rootCount == 0 {
 		return nil, errors.New("certgate: CA bundle has no self-signed root certificate")
 	}
-	return &CA{roots: roots, intermediates: intermediates, certs: certs}, nil
+	return &CA{
+		roots:             roots,
+		intermediates:     intermediates,
+		certs:             certs,
+		gostRoots:         gostRoots,
+		gostIntermediates: gostIntermediates,
+	}, nil
 }
 
 // hasUnsupportedCA сообщает, что цепочку листа не проверить средствами Go:
@@ -224,6 +245,9 @@ func (a *Authenticator) verifyChain(r *http.Request, leaf *x509.Certificate) err
 	if a.cfg.VerifyChain != nil {
 		return a.cfg.VerifyChain(leaf, a.cfg.CA.certs)
 	}
+	if handled, err := a.verifyGOST(leaf, r, now); handled {
+		return err
+	}
 	inter := a.cfg.CA.intermediates.Clone()
 	if r.TLS != nil {
 		for _, c := range r.TLS.PeerCertificates {
@@ -238,13 +262,48 @@ func (a *Authenticator) verifyChain(r *http.Request, leaf *x509.Certificate) err
 		CurrentTime:   now,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	})
-	// ГОСТ-сертификаты (JaCarta-2 ГОСТ, PKI/ГОСТ, SE, 3 ГОСТ) Go проверить не умеет:
-	// ошибка неизвестного алгоритма. Тогда хватает пина отпечатка и срока действия.
-	// Verify заворачивает её в UnknownAuthorityError, поэтому смотрим и по тексту.
+	// ГОСТ-подпись Go не проверяет, поэтому ГОСТ-лист идёт в x509gost.
+	// handled=false - лист не ГОСТ или смешанная цепочка, дальше обычный путь.
 	if err != nil && (isUnsupportedAlg(err) || a.hasUnsupportedCA(leaf)) {
 		return nil
 	}
 	return err
+}
+
+func (a *Authenticator) verifyGOST(leaf *x509.Certificate, r *http.Request, now time.Time) (bool, error) {
+	g, err := x509gost.ParseCertificate(leaf.Raw)
+	if err != nil || !g.IsGOST {
+		return false, nil
+	}
+	roots := a.cfg.CA.gostRoots
+	if len(roots) == 0 {
+		// В бандле нет ГОСТ-корней - пусть решает фолбэк по пину и срокам.
+		return false, nil
+	}
+	inters := append([]*x509gost.Certificate(nil), a.cfg.CA.gostIntermediates...)
+	if r.TLS != nil {
+		for _, c := range r.TLS.PeerCertificates {
+			if c == nil || len(c.Raw) == 0 || bytes.Equal(c.Raw, leaf.Raw) {
+				continue
+			}
+			if gi, gerr := x509gost.ParseCertificate(c.Raw); gerr == nil && gi.IsGOST {
+				inters = append(inters, gi)
+			}
+		}
+	}
+	if _, err := g.Verify(x509gost.VerifyOptions{
+		Roots:             a.cfg.CA.roots,
+		GOSTRoots:         roots,
+		GOSTIntermediates: inters,
+		CurrentTime:       now,
+		KeyUsages:         []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		if strings.Contains(err.Error(), "mixed chain") {
+			return false, nil
+		}
+		return true, fmt.Errorf("certgate: GOST chain verification failed: %w", err)
+	}
+	return true, nil
 }
 
 func isUnsupportedAlg(err error) bool {

@@ -1,8 +1,11 @@
 module github.com/zoi1op/certgate
 
-go 1.23.0
+go 1.24
 
-require github.com/gin-gonic/gin v1.11.0
+require (
+	github.com/gin-gonic/gin v1.11.0
+	github.com/tarantool/go-gostcrypto v0.2.0
+)
 
 require (
 	github.com/bytedance/sonic v1.14.0 // indirect

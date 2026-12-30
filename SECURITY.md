@@ -19,19 +19,20 @@ In scope:
 - CSRF token bypass on `CSRF()` or logout
 - open redirect via `next`
 - rate-limit bypass on the login endpoint
-- trusting the proxy cert header without the marker header
+- trusting the proxy cert header without the marker header (or from outside `TrustedProxies`)
 - anything else that lets an unauthenticated user into a protected route
 
 Out of scope / known by design:
 
 - someone with the physical token and its PIN/fingerprint can log in
-- logout is stateless: a copied session cookie stays valid until it expires
-- GOST certificates are checked by fingerprint and validity dates only, unless `Config.VerifyChain` is set
+- revocation is per-instance by default: with several app instances pass a shared `RevocationStore` (otherwise logout only kills the session on the node that handled it)
+- GOST certificates are cryptographically verified against the CA bundle when a GOST root is present; mixed GOST/non-GOST chains or bundles without a GOST root fall back to fingerprint + validity dates
 - compromised `SessionSecret` or server filesystem
 
 ## Good to know when deploying
 
-- Strip `X-Certgate-Auth` and the client-cert header on every public route that proxies to the same backend.
+- Strip `X-Certgate-Auth` and the client-cert header on every public route that proxies to the same backend, and set `TrustedProxies` to your proxy addresses.
+- Don't rely on the default `MarkerValue: mtls` if the backend is reachable directly: use a random shared secret or `TrustedProxies`.
 - Use `ClientIPFromHeaders` only with headers your proxy overwrites, otherwise the per-IP limit is spoofable.
 - Keep `SessionSecret` random (32+ bytes) and `CookieDomain` as narrow as possible.
 - Serve everything over HTTPS; don't set `AllowInsecureHTTP` in production.
