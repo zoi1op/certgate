@@ -22,8 +22,8 @@ import (
 	"github.com/zoi1op/certgate/providers/openvpn"
 )
 
-func TestVPNServer(t *testing.T) {
-	dir := t.TempDir()
+func setupClient(t *testing.T, dir string) tls.Certificate {
+	t.Helper()
 	now := time.Now()
 	root := &x509.Certificate{
 		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Test CA"},
@@ -58,9 +58,15 @@ func TestVPNServer(t *testing.T) {
 	}
 	save("CERTGATE_CA", root, key)
 	save("CERTGATE_VPN_CERT", user, client)
-	fp := certgate.Fingerprint(user)
-	t.Setenv("CERTGATE_FP", fp)
+	t.Setenv("CERTGATE_FP", certgate.Fingerprint(user))
 	t.Setenv("CERTGATE_SECRET", rand.Text()+rand.Text())
+	return tls.Certificate{Certificate: [][]byte{user.Raw}, PrivateKey: client}
+}
+
+func TestVPNServer(t *testing.T) {
+	dir := t.TempDir()
+	setupClient(t, dir)
+	fp := os.Getenv("CERTGATE_FP")
 	t.Setenv("CERTGATE_VPN_DIR", dir)
 	t.Setenv("CERTGATE_VPN_POOL", "10.8.0.0/24")
 	srv, err := newServer()
@@ -71,7 +77,7 @@ func TestVPNServer(t *testing.T) {
 		t.Fatal("unexpected browser client certificate request")
 	}
 	const ip = "10.8.0.12"
-	since := now.Unix() - 10
+	since := time.Now().Unix() - 10
 	env := map[string]string{"common_name": "alice", "time_unix": strconv.FormatInt(since, 10), "ifconfig_pool_remote_ip": ip, "tls_digest_sha256_0": fp}
 	hook := func(event string) {
 		t.Helper()
@@ -103,7 +109,15 @@ func TestVPNServer(t *testing.T) {
 	get("/auth/login", nil, 401)
 	hook("client-connect")
 	cookie := get("/auth/login", nil, 303).Cookies()[0]
-	get("/api/me", cookie, 200)
+	me := get("/api/me", cookie, 200)
+	checkProfile(t, me)
+	for _, path := range []string{"/auth/confirm", "/api/sessions/revoke-all"} {
+		w := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "https://corp.example"+path, nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("VPN mode exposed %s: %d", path, w.Code)
+		}
+	}
 	hook("client-disconnect")
 	get("/api/me", cookie, 401)
 	hook("client-connect")

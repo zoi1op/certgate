@@ -1,5 +1,5 @@
-// Пример: Gin-приложение, куда пускает только владелец сертификата.
-// Запуск: CERTGATE_SECRET=<secret> CERTGATE_CA=ca.pem CERTGATE_FP=<sha256> go run example/main.go
+// Пример входа в Gin по сертификату или через OpenVPN.
+// Запуск из корня репозитория: go run ./example.
 package main
 
 import (
@@ -23,15 +23,12 @@ func newServer() (*http.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	secret := []byte(os.Getenv("CERTGATE_SECRET"))
-
 	cfg := certgate.Config{
 		CA:            ca,
-		Allowed:       []certgate.PinnedCert{{SHA256: env("CERTGATE_FP", ""), Label: "JaCarta"}},
-		SessionSecret: secret,
-		LoginPath:     "/auth/login",
-		LogoutPath:    "/auth/logout",
-		DefaultNext:   "/",
+		Allowed:       []certgate.PinnedCert{{SHA256: os.Getenv("CERTGATE_FP")}},
+		SessionSecret: []byte(os.Getenv("CERTGATE_SECRET")),
+		Sessions:      certgate.NewMemorySessions(),
+		SessionLimit:  3,
 	}
 	clientAuth := tls.RequestClientCert
 	if dir, enabled := os.LookupEnv("CERTGATE_VPN_DIR"); enabled {
@@ -53,19 +50,36 @@ func newServer() (*http.Server, error) {
 	r.Use(certgate.SecureHeaders())
 	auth.RegisterRoutes(r)
 
-	r.GET("/", func(c *gin.Context) { c.Redirect(http.StatusSeeOther, "/panel") })
+	// После выхода ждём явного входа.
+	r.GET("/", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"login": auth.LoginURL("/panel")})
+	})
 	r.GET("/panel", auth.Require(), func(c *gin.Context) {
 		s, _ := certgate.SessionFrom(c)
 		c.JSON(http.StatusOK, gin.H{"hello": s.CommonName, "csrf": auth.CSRFToken(s)})
 	})
 	r.GET("/api/me", auth.RequireAPI(), func(c *gin.Context) {
 		s, _ := certgate.SessionFrom(c)
-		c.JSON(http.StatusOK, s)
+		c.JSON(http.StatusOK, gin.H{"user": s.CommonName, "csrf": auth.CSRFToken(s)})
 	})
+
+	if cfg.VPN == nil {
+		r.POST("/auth/confirm", auth.FreshAuthHandler())
+		r.POST("/api/sessions/revoke-all", auth.RequireAPI(), auth.CSRF(),
+			auth.RequireFreshAuth(2*time.Minute), func(c *gin.Context) {
+				s, _ := certgate.SessionFrom(c)
+				// Без Identity ключом пользователя служит отпечаток.
+				if err := auth.Sessions().RevokeAll(c.Request.Context(), s.Fingerprint); err != nil {
+					c.AbortWithStatus(http.StatusServiceUnavailable)
+					return
+				}
+				c.Status(http.StatusNoContent)
+			})
+	}
 
 	// В режиме VPN браузер не запрашивает сертификат у пользователя.
 	return &http.Server{
-		Addr:              env("CERTGATE_ADDR", ":8443"),
+		Addr:              env("CERTGATE_ADDR", "127.0.0.1:8443"),
 		Handler:           r,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
