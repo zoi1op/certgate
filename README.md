@@ -17,7 +17,7 @@ It checks the certificate chain against your CA bundle, pins the leaf certificat
 go get github.com/zoi1op/certgate
 ```
 
-Go 1.24+, CI runs on 1.25, 1.26 and 1.27.
+Go 1.25+, CI runs on 1.25, 1.26 and 1.27.
 
 ## What you get
 

@@ -7,6 +7,10 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "deps"
+    # gin 1.13+ требует go >= 1.26, а мы держим поддержку 1.25.
+    ignore:
+      - dependency-name: github.com/gin-gonic/gin
+        versions: [">= 1.13.0"]
     groups:
       go-deps:
         patterns: ["*"]
