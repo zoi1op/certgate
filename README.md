@@ -105,7 +105,7 @@ The library only cares about the X.509 certificate the browser sends, so the tok
 
 Biometrics (PKI/BIO, PKI/BIO/ГОСТ, SecurBIO) work transparently: fingerprint or PIN unlocks the token inside the device, and only then does the certificate appear in the browser. No app-side changes needed - the library just receives the cert and verifies it.
 
-RSA and ECDSA certificates (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) are verified fully against the CA bundle with Go's `crypto/x509`. GOST 34.10-2001/2012-256/512 certificates (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) are verified against the same CA bundle too: chain, signature, validity dates and `clientAuth` EKU (256-bit leaf signed by a 512-bit CA works). This uses [go-gostcrypto](https://github.com/tarantool/go-gostcrypto) (`x509gost`), pure Go, no cgo and no CryptoPro needed. If the GOST root is missing from the bundle or the chain is mixed GOST/non-GOST, the library falls back to the pinned SHA-256 fingerprint and the leaf dates. `Config.VerifyChain` still replaces the built-in check (the leaf dates are checked first):
+RSA and ECDSA certificates (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) are verified fully against the CA bundle with Go's `crypto/x509`. GOST 34.10-2001/2012-256/512 certificates (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) are verified against the same CA bundle too: chain, signature, validity dates and `clientAuth` EKU (256-bit leaf signed by a 512-bit CA works). This uses [go-gostcrypto](https://github.com/tarantool/go-gostcrypto) (`x509gost`), pure Go, no cgo and no CryptoPro needed. Mixed chains also work (e.g. RSA root -> GOST intermediate -> GOST leaf): every link is checked by its own algorithm, with the issuer taken from the CA bundle or the TLS chain. If there is no GOST root in the bundle and no issuer can be found at all, the library falls back to the pinned SHA-256 fingerprint and the leaf dates. `Config.VerifyChain` still replaces the built-in check (the leaf dates are checked first):
 
 ```go
 auth, _ := certgate.New(certgate.Config{
@@ -143,7 +143,7 @@ One thing to keep in mind: OpenVPN with GOST keys (CryptoPro/OpenSSL GOST engine
 - `next` is validated: only local absolute paths, no open redirects.
 - Per-IP login rate limit on by default; use `ClientIPFromHeaders` only with headers your proxy overwrites.
 - Proxy cert header is trusted only together with the marker header (and from `TrustedProxies` if set); header and cookie sizes are capped, maps are bounded.
-- GOST chains are cryptographically verified (chain, signature, EKU, dates) against the CA bundle when a GOST root is present.
+- GOST chains are cryptographically verified (chain, signature, EKU, dates) against the CA bundle when a GOST root is present, including mixed chains (RSA/ECDSA link next to GOST links).
 - Raw error details stay in `Failure.Err` / audit events, never in the client response.
 - `SecureHeaders()` is an optional Gin middleware with `no-store`, `nosniff`, `DENY`, `no-referrer`.
 
