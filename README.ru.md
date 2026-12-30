@@ -1,5 +1,7 @@
 # certgate
 
+<img src="assets/certgate-logo.png" width="180" alt="Три USB-токена и смарт-карта JaCarta с мордочками Go-суслика">
+
 Вход по клиентскому сертификату (mTLS) для Gin - сделано под токены JaCarta.
 
 [English](README.md) | [Русский](README.ru.md)

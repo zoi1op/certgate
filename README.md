@@ -1,5 +1,7 @@
 # certgate
 
+<img src="assets/certgate-logo.png" width="180" alt="Three JaCarta USB tokens and a smart card with Go gopher faces">
+
 Client-certificate (mTLS) login for Gin - built for JaCarta tokens.
 
 [English](README.md) | [Русский](README.ru.md)
