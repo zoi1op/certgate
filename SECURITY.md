@@ -26,7 +26,7 @@ Out of scope / known by design:
 
 - someone with the physical token and its PIN/fingerprint can log in
 - revocation is per-instance by default: with several app instances pass a shared `RevocationStore` (otherwise logout only kills the session on the node that handled it)
-- GOST certificates are cryptographically verified against the CA bundle when a GOST root is present; mixed GOST/non-GOST chains or bundles without a GOST root fall back to fingerprint + validity dates
+- GOST certificates are cryptographically verified against the CA bundle when a GOST root is present; mixed GOST/non-GOST chains or bundles without a GOST root fall back to fingerprint + validity dates + `clientAuth` EKU
 - compromised `SessionSecret` or server filesystem
 
 ## Good to know when deploying

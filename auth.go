@@ -83,6 +83,9 @@ func New(cfg Config) (*Authenticator, error) {
 	if strings.HasPrefix(a.cfg.CookieName, "__Host-") && (a.cfg.CookieDomain != "" || a.cfg.CookiePath != "/") {
 		return nil, errors.New("certgate: __Host- cookie requires empty CookieDomain and CookiePath /")
 	}
+	if strings.HasPrefix(a.cfg.CookieName, "__Host-") && a.cfg.AllowInsecureHTTP {
+		return nil, errors.New("certgate: __Host- cookie requires HTTPS (AllowInsecureHTTP is set)")
+	}
 	if strings.HasPrefix(a.cfg.CookieName, "__Secure-") && a.cfg.AllowInsecureHTTP {
 		return nil, errors.New("certgate: __Secure- cookie requires HTTPS (AllowInsecureHTTP is set)")
 	}

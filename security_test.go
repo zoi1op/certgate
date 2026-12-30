@@ -286,6 +286,7 @@ func TestCookiePrefixesAndSameSite(t *testing.T) {
 		{"host with domain", func(c *Config) { c.CookieName = "__Host-certgate"; c.CookieDomain = "example.com" }, false},
 		{"host with path", func(c *Config) { c.CookieName = "__Host-certgate"; c.CookiePath = "/app" }, false},
 		{"host fine", func(c *Config) { c.CookieName = "__Host-certgate" }, true},
+		{"host over http", func(c *Config) { c.CookieName = "__Host-certgate"; c.AllowInsecureHTTP = true }, false},
 		{"secure over http", func(c *Config) { c.CookieName = "__Secure-certgate"; c.AllowInsecureHTTP = true }, false},
 		{"none over http", func(c *Config) { c.SameSite = http.SameSiteNoneMode; c.AllowInsecureHTTP = true }, false},
 		{"none over https", func(c *Config) { c.SameSite = http.SameSiteNoneMode }, true},

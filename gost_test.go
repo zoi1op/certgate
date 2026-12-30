@@ -2,6 +2,8 @@ package certgate
 
 import (
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -11,6 +13,7 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -498,6 +501,99 @@ func TestGOSTEKU(t *testing.T) {
 	a := newTestAuth(t, testPKI{ca: ca, fp: Fingerprint(leaf)}, nil)
 	if code, _ := gostLogin(t, a, newRouter(a), leaf, nil, false); code != http.StatusForbidden {
 		t.Fatalf("GOST serverAuth-only leaf accepted: code=%d", code)
+	}
+}
+
+// Фолбэк без ГОСТ-корня (пин + сроки) всё равно обязан проверять EKU.
+func TestGOSTEKUWithoutGOSTRoot(t *testing.T) {
+	now := time.Now()
+	rootKey := newGOSTKey(t, 256)
+	makeLeaf := func(cn string, eku asn1.ObjectIdentifier) *x509.Certificate {
+		t.Helper()
+		leafKey := newGOSTKey(t, 256)
+		der, err := buildGOSTCert(gostCertSpec{
+			cn: cn, issuerCN: "Absent GOST Root", serial: 2,
+			notBefore: now.Add(-time.Hour), notAfter: now.Add(24 * time.Hour),
+			ekuOIDs:  []asn1.ObjectIdentifier{eku},
+			curveOID: leafKey.curveOID, pubKeyOID: leafKey.pubKeyOID,
+			sigAlgoOID: rootKey.sigAlgoOID, sigAlgo: rootKey.algo,
+			priv: leafKey.priv, pub: leafKey.pub, signerPriv: rootKey.priv, signerCurveOID: rootKey.curveOID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return leaf
+	}
+	other := newTestPKI(t, "alice")
+	// В бандле только не-ГОСТ корень, выпускающего ГОСТ-листа там нет.
+	serverOnly := makeLeaf("gost-server-only", oidServerAuth)
+	a := newTestAuth(t, testPKI{ca: other.ca, fp: Fingerprint(serverOnly)}, nil)
+	if code, _ := gostLogin(t, a, newRouter(a), serverOnly, nil, false); code != http.StatusForbidden {
+		t.Fatalf("GOST serverAuth-only leaf accepted via fallback: code=%d", code)
+	}
+	clientAuth := makeLeaf("gost-client", oidClientAuth)
+	b := newTestAuth(t, testPKI{ca: other.ca, fp: Fingerprint(clientAuth)}, nil)
+	if code, cn := gostLogin(t, b, newRouter(b), clientAuth, nil, false); code != http.StatusSeeOther || cn != "gost-client" {
+		t.Fatalf("GOST clientAuth leaf rejected via fallback: code=%d cn=%q", code, cn)
+	}
+}
+
+// Перебор кандидатов ГОСТ-цепочки ограничен, длинный TLS-чейн не вешает CPU.
+func TestGOSTChainAttemptCap(t *testing.T) {
+	now := time.Now()
+	rootKey := newGOSTKey(t, 256)
+	leafKey := newGOSTKey(t, 256)
+	der, err := buildGOSTCert(gostCertSpec{
+		cn: "cap-leaf", issuerCN: "Cap Root", serial: 2,
+		notBefore: now.Add(-time.Hour), notAfter: now.Add(24 * time.Hour),
+		ekuOIDs:  []asn1.ObjectIdentifier{oidClientAuth},
+		curveOID: leafKey.curveOID, pubKeyOID: leafKey.pubKeyOID,
+		sigAlgoOID: rootKey.sigAlgoOID, sigAlgo: rootKey.algo,
+		priv: leafKey.priv, pub: leafKey.pub, signerPriv: rootKey.priv, signerCurveOID: rootKey.curveOID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Много левых CA с тем же CN издателя: каждое звено не сходится.
+	chain := []*x509.Certificate{leaf}
+	for i := 0; i < maxChainAttempts+10; i++ {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(int64(1000 + i)),
+			Subject:               pkix.Name{CommonName: "Cap Root"},
+			NotBefore:             now.Add(-time.Hour),
+			NotAfter:              now.Add(48 * time.Hour),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		cder, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := x509.ParseCertificate(cder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain = append(chain, c)
+	}
+	other := newTestPKI(t, "alice")
+	a := newTestAuth(t, testPKI{ca: other.ca, fp: Fingerprint(leaf)}, nil)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.TLS = &tls.ConnectionState{PeerCertificates: chain}
+	if err := a.verifyChain(req, leaf); !errors.Is(err, errGOSTTooManyAttempts) {
+		t.Fatalf("verifyChain = %v, want %v", err, errGOSTTooManyAttempts)
 	}
 }
 

@@ -290,14 +290,23 @@ func (a *Authenticator) verifyChain(r *http.Request, leaf *x509.Certificate) err
 	// ГОСТ-подпись Go не проверяет, поэтому ГОСТ-лист идёт в x509gost.
 	// handled=false - лист не ГОСТ или смешанная цепочка, дальше обычный путь.
 	if err != nil && (isUnsupportedAlg(err) || a.hasUnsupportedCA(leaf)) {
+		// Фолбэк по пину и срокам: EKU всё равно обязан разрешать clientAuth.
+		if !leafAllowsClientAuth(leaf) {
+			return errors.New("certgate: certificate EKU does not allow clientAuth")
+		}
 		return nil
 	}
 	return err
 }
 
+// maxChainAttempts ограничивает перебор кандидатов ГОСТ-цепочки, чтобы
+// длинный TLS-чейн с кучей одинаковых subject не съел CPU.
+const maxChainAttempts = 256
+
 var (
-	errGOSTMixedChain = errors.New("certgate: mixed GOST/non-GOST chain")
-	errGOSTNoRoots    = errors.New("certgate: CA bundle has no GOST root")
+	errGOSTMixedChain      = errors.New("certgate: mixed GOST/non-GOST chain")
+	errGOSTNoRoots         = errors.New("certgate: CA bundle has no GOST root")
+	errGOSTTooManyAttempts = errors.New("certgate: too many GOST chain candidates")
 )
 
 func (a *Authenticator) verifyGOST(leaf *x509.Certificate, r *http.Request, now time.Time) (bool, error) {
@@ -378,15 +387,15 @@ func (a *Authenticator) verifyMixedGOSTChain(leaf *x509.Certificate, r *http.Req
 	for _, c := range a.cfg.CA.rootCerts {
 		roots[string(c.Raw)] = true
 	}
-	attempted := false
-	err := a.walkGOSTChain(newChainCert(leaf), cands, roots, now, 0, map[string]bool{string(leaf.Raw): true}, &attempted)
+	attempts := 0
+	err := a.walkGOSTChain(newChainCert(leaf), cands, roots, now, 0, map[string]bool{string(leaf.Raw): true}, &attempts)
 	if err != nil {
-		return attempted, err
+		return attempts > 0, err
 	}
 	return true, nil
 }
 
-func (a *Authenticator) walkGOSTChain(child chainCert, cands []chainCert, roots map[string]bool, now time.Time, depth int, path map[string]bool, attempted *bool) error {
+func (a *Authenticator) walkGOSTChain(child chainCert, cands []chainCert, roots map[string]bool, now time.Time, depth int, path map[string]bool, attempts *int) error {
 	if depth > 10 {
 		return errors.New("certgate: GOST chain is too long")
 	}
@@ -395,7 +404,10 @@ func (a *Authenticator) walkGOSTChain(child chainCert, cands []chainCert, roots 
 		if path[string(parent.std.Raw)] || !issuerMatches(parent.std, child.std) {
 			continue
 		}
-		*attempted = true
+		if *attempts >= maxChainAttempts {
+			return errGOSTTooManyAttempts
+		}
+		*attempts++
 		if err := verifyChainLink(child, parent, now, depth); err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -406,7 +418,7 @@ func (a *Authenticator) walkGOSTChain(child chainCert, cands []chainCert, roots 
 			return nil
 		}
 		path[string(parent.std.Raw)] = true
-		err := a.walkGOSTChain(parent, cands, roots, now, depth+1, path, attempted)
+		err := a.walkGOSTChain(parent, cands, roots, now, depth+1, path, attempts)
 		delete(path, string(parent.std.Raw))
 		if err == nil {
 			return nil
