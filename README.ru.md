@@ -104,7 +104,21 @@ auth, _ := certgate.New(certgate.Config{
 
 Биометрия (PKI/BIO, PKI/BIO/ГОСТ, SecurBIO) работает прозрачно: отпечаток или PIN разблокируют токен внутри устройства, и только потом сертификат появляется в браузере. В приложении ничего менять не надо - библиотека просто получает сертификат и проверяет его.
 
-RSA и ECDSA сертификаты (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) проверяются полностью по CA-бандлу. ГОСТ 34.10-2012/2018 (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) стандартный `crypto/x509` в Go не умеет, поэтому для них проверяются срок действия и пин SHA-256 отпечатка. Бандлы с ГОСТ-корнями тоже разбираются, а `LoadCAFiles` склеивает несколько CA-файлов (например CA от OpenVPN + корпоративный CA).
+RSA и ECDSA сертификаты (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) проверяются полностью по CA-бандлу. ГОСТ 34.10-2012/2018 (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) стандартный `crypto/x509` в Go не умеет, поэтому по умолчанию проверяются срок действия и пин SHA-256 отпечатка. Если нужна настоящая проверка ГОСТ-цепочки, задай `Config.VerifyChain` - он заменяет встроенную проверку (срок листа всё равно проверяется до вызова):
+
+```go
+auth, _ := certgate.New(certgate.Config{
+	CA:            ca,
+	Allowed:       allowed,
+	SessionSecret: secret,
+	VerifyChain: func(leaf *x509.Certificate, cas []*x509.Certificate) error {
+		// например, проверка через КриптоПро/openssl или pure-Go ГОСТ-библиотеку
+		return verifyGOST(leaf, cas)
+	},
+})
+```
+
+Бандлы с ГОСТ-корнями тоже разбираются, а `LoadCAFiles` склеивает несколько CA-файлов (например CA от OpenVPN + корпоративный CA).
 
 Работает в Chrome/Edge на Windows с JaCarta CSP или КриптоПро CSP, на Linux/macOS - через p11-kit/OpenSC (токены CCID, драйвер не нужен). Сертификату нужен EKU `clientAuth`.
 
@@ -153,6 +167,7 @@ RSA и ECDSA сертификаты (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОС
 | `ClientCertFormat` | `base64-der` | или `url-pem` |
 | `RateLimit` / `RateLimitWindow` | 30 / 1м | минус - выключить |
 | `ClientIP` | `RemoteAddr` | |
+| `VerifyChain` | встроенная | своя проверка цепочки (для ГОСТ) |
 | `FailureHandler` | JSON | |
 | `SuccessHandler` | `303` на `next` | |
 | `OnEvent` | - | аудит |

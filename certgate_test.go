@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -598,6 +599,49 @@ func TestUnknownAlgorithmFallback(t *testing.T) {
 	newRouter(b).ServeHTTP(w, req)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("unknown alg unpinned = %d", w.Code)
+	}
+}
+
+func TestVerifyChainHook(t *testing.T) {
+	p := newTestPKI(t, "alice")
+	var calls int
+	var gotCAs int
+	a := newTestAuth(t, p, func(c *Config) {
+		c.VerifyChain = func(leaf *x509.Certificate, cas []*x509.Certificate) error {
+			calls++
+			gotCAs = len(cas)
+			if leaf.Subject.CommonName != "alice" {
+				return errors.New("nope")
+			}
+			return nil
+		}
+	})
+	req := httptest.NewRequest(http.MethodGet, "/auth/login", nil)
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{p.leaf}}
+	w := httptest.NewRecorder()
+	newRouter(a).ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther || calls != 1 || gotCAs != 1 {
+		t.Fatalf("hook: status=%d calls=%d cas=%d", w.Code, calls, gotCAs)
+	}
+
+	// Хук вернул ошибку - 403, даже если лист в Allowed.
+	b := newTestAuth(t, p, func(c *Config) {
+		c.VerifyChain = func(*x509.Certificate, []*x509.Certificate) error {
+			return errors.New("bad gost signature")
+		}
+	})
+	w = httptest.NewRecorder()
+	newRouter(b).ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("hook error = %d", w.Code)
+	}
+
+	// Срок действия проверяется и при своём хуке.
+	p.leaf.NotAfter = time.Now().Add(-time.Minute)
+	w = httptest.NewRecorder()
+	newRouter(a).ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expired with hook = %d", w.Code)
 	}
 }
 

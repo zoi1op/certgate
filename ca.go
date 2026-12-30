@@ -177,6 +177,9 @@ func (a *Authenticator) verifyChain(r *http.Request, leaf *x509.Certificate) err
 	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
 		return errors.New("certgate: certificate is not valid at the current time")
 	}
+	if a.cfg.VerifyChain != nil {
+		return a.cfg.VerifyChain(leaf, a.cfg.CA.certs)
+	}
 	inter := a.cfg.CA.intermediates.Clone()
 	if r.TLS != nil {
 		for _, c := range r.TLS.PeerCertificates {

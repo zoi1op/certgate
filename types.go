@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"time"
 
+	"crypto/x509"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -152,6 +154,12 @@ type Config struct {
 	// ClientIP - IP клиента для лимита и логов. По умолчанию берётся из RemoteAddr.
 	// За прокси, который перезаписывает заголовки, - ClientIPFromHeaders.
 	ClientIP func(*http.Request) string
+
+	// VerifyChain заменяет встроенную проверку цепочки (Go x509 + фолбэк для ГОСТ).
+	// Получает лист и все CA из бандла. Срок действия листа проверяется до вызова
+	// в любом случае. Пригодится, если нужно проверить ГОСТ-подпись через
+	// КриптоПро/openssl или pure-Go библиотеку.
+	VerifyChain func(leaf *x509.Certificate, cas []*x509.Certificate) error
 
 	// FailureHandler рисует ответ на отказ. Дефолт - JSON {"error":..., "message":...}.
 	FailureHandler func(c *gin.Context, f Failure)

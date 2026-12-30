@@ -104,7 +104,21 @@ The library only cares about the X.509 certificate the browser sends, so the tok
 
 Biometrics (PKI/BIO, PKI/BIO/ГОСТ, SecurBIO) work transparently: fingerprint or PIN unlocks the token inside the device, and only then does the certificate appear in the browser. No app-side changes needed - the library just receives the cert and verifies it.
 
-RSA and ECDSA certificates (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) are verified fully against the CA bundle. GOST 34.10-2012/2018 certificates (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) can't be checked by Go's `crypto/x509`, so for those the library checks the validity dates and relies on the pinned SHA-256 fingerprint. Bundles with GOST roots are parsed too, and `LoadCAFiles` merges several CA files (e.g. OpenVPN CA + corporate CA).
+RSA and ECDSA certificates (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) are verified fully against the CA bundle. GOST 34.10-2012/2018 certificates (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) can't be checked by Go's `crypto/x509`, so by default the library checks the validity dates and relies on the pinned SHA-256 fingerprint. If you need real GOST chain verification, set `Config.VerifyChain` - it replaces the built-in check (the leaf dates are still checked first):
+
+```go
+auth, _ := certgate.New(certgate.Config{
+	CA:            ca,
+	Allowed:       allowed,
+	SessionSecret: secret,
+	VerifyChain: func(leaf *x509.Certificate, cas []*x509.Certificate) error {
+		// e.g. verify with CryptoPro/openssl or a pure-Go GOST library
+		return verifyGOST(leaf, cas)
+	},
+})
+```
+
+Bundles with GOST roots are parsed too, and `LoadCAFiles` merges several CA files (e.g. OpenVPN CA + corporate CA).
 
 Works in Chrome/Edge on Windows with JaCarta CSP or CryptoPro CSP, and on Linux/macOS through p11-kit/OpenSC (tokens are CCID, no driver needed). The cert needs `clientAuth` EKU.
 
@@ -153,6 +167,7 @@ Found a bug? See [SECURITY.md](SECURITY.md).
 | `ClientCertFormat` | `base64-der` | or `url-pem` |
 | `RateLimit` / `RateLimitWindow` | 30 / 1m | negative disables |
 | `ClientIP` | `RemoteAddr` | |
+| `VerifyChain` | встроенная | своя проверка цепочки (для ГОСТ) |
 | `FailureHandler` | JSON | |
 | `SuccessHandler` | `303` to `next` | |
 | `OnEvent` | - | audit hook |

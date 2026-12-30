@@ -26,7 +26,7 @@ Out of scope / known by design:
 
 - someone with the physical token and its PIN/fingerprint can log in
 - logout is stateless: a copied session cookie stays valid until it expires
-- GOST certificates are checked by fingerprint and validity dates only (Go's `crypto/x509` can't verify GOST signatures)
+- GOST certificates are checked by fingerprint and validity dates only, unless `Config.VerifyChain` is set
 - compromised `SessionSecret` or server filesystem
 
 ## Good to know when deploying
