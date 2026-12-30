@@ -73,6 +73,23 @@ func twoCertCA(t *testing.T, a, b testPKI) *CA {
 	return ca
 }
 
+func TestProxyHeadersDisabledByDefault(t *testing.T) {
+	p := newTestPKI(t, "alice")
+	for _, proxies := range [][]string{nil, {}, {" "}} {
+		a := newTestAuth(t, p, func(c *Config) { c.TrustedProxies = proxies })
+		for _, scheme := range []string{"http", "https"} {
+			req := httptest.NewRequest(http.MethodGet, scheme+"://example.com/auth/login", nil)
+			req.Header.Set("X-Certgate-Auth", "mtls")
+			req.Header.Set("X-Client-Cert-Der-B64", base64.StdEncoding.EncodeToString(p.leaf.Raw))
+			w := httptest.NewRecorder()
+			newRouter(a).ServeHTTP(w, req)
+			if w.Code != http.StatusUnauthorized || len(w.Result().Cookies()) != 0 {
+				t.Fatalf("%s proxies=%q: expected 401 without session, got %d", scheme, proxies, w.Code)
+			}
+		}
+	}
+}
+
 func TestTrustedProxies(t *testing.T) {
 	p := newTestPKI(t, "alice")
 	other := newTestPKI(t, "mallory")

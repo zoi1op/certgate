@@ -175,11 +175,10 @@ func (a *Authenticator) allowedFor(fp string) (PinnedCert, bool) {
 }
 
 // trustProxyHeader решает, можно ли верить заголовку с сертификатом от этого
-// запроса. Если TrustedProxies задан - только для адресов оттуда. Если не
-// задан - для всех, но прямой TLS-сертификат всё равно в приоритете.
+// запроса. Без явного списка прокси принимаем только прямой TLS.
 func (a *Authenticator) trustProxyHeader(r *http.Request) bool {
 	if len(a.trustedProxies) == 0 {
-		return r.TLS == nil || len(r.TLS.PeerCertificates) == 0
+		return false
 	}
 	ip := net.ParseIP(remoteHost(r))
 	if ip == nil {
@@ -194,7 +193,7 @@ func (a *Authenticator) trustProxyHeader(r *http.Request) bool {
 }
 
 // clientCertificate достаёт лист сертификата. Заголовку прокси верим только
-// с маркером и (если задано) с доверенного адреса прокси, иначе берём
+// с маркером и с доверенного адреса прокси, иначе берём
 // сертификат из прямого TLS-соединения.
 func (a *Authenticator) clientCertificate(r *http.Request) *x509.Certificate {
 	if a.trustProxyHeader(r) && subtle.ConstantTimeCompare([]byte(r.Header.Get(a.cfg.MarkerHeader)), []byte(a.cfg.MarkerValue)) == 1 {

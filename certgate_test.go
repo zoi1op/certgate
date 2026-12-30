@@ -247,9 +247,14 @@ func TestNoCertAndUntrustedAndUnpinned(t *testing.T) {
 	}
 }
 
+// httptest.NewRequest uses 192.0.2.1 as the remote IP.
+func trustTestProxy(c *Config) {
+	c.TrustedProxies = []string{"192.0.2.1"}
+}
+
 func TestLoginViaProxyHeaders(t *testing.T) {
 	p := newTestPKI(t, "alice")
-	a := newTestAuth(t, p, nil)
+	a := newTestAuth(t, p, trustTestProxy)
 	r := newRouter(a)
 	derB64 := base64.StdEncoding.EncodeToString(p.leaf.Raw)
 
@@ -283,8 +288,10 @@ func TestLoginViaProxyHeaders(t *testing.T) {
 	}
 
 	// URL-encoded PEM (nginx).
-	aPEM := newTestAuth(t, p, func(c *Config) { c.ClientCertFormat = CertFormatURLPEM })
-	aPEM.cfg.MarkerHeader = "X-Certgate-Auth"
+	aPEM := newTestAuth(t, p, func(c *Config) {
+		trustTestProxy(c)
+		c.ClientCertFormat = CertFormatURLPEM
+	})
 	req = httptest.NewRequest(http.MethodGet, "/auth/login", nil)
 	req.Header.Set("X-Certgate-Auth", "mtls")
 	req.Header.Set("X-Client-Cert-Der-B64", url.PathEscape(string(p.leafPEM)))

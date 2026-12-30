@@ -36,7 +36,7 @@ go get github.com/zoi1op/certgate
 
 ## Использование
 
-Рабочий пример с прямым TLS - в [example/main.go](example/main.go).
+Рабочий пример с прямым TLS - в [example/main.go](example/main.go). Задай `CERTGATE_CA`, `CERTGATE_FP` и `CERTGATE_SECRET` (случайный секрет длиной от 32 байт). Положи серверный сертификат и ключ в `cert.pem` и `key.pem`.
 
 ```go
 ca, _ := certgate.LoadCAFile("jacarta-ca.pem")
@@ -53,6 +53,7 @@ if err != nil {
 }
 
 r := gin.Default()
+r.Use(certgate.SecureHeaders())
 auth.RegisterRoutes(r)
 
 r.GET("/panel", auth.Require(), func(c *gin.Context) {
@@ -76,7 +77,7 @@ openssl x509 -in client.cer -inform DER -noout -fingerprint -sha256
 
 Браузер предлагает сертификат только на хосте, который его явно просит. Если сайт за Cloudflare или CDN, токен до прокси не доходит - поэтому логин вешают на отдельный DNS-only хост на другом порту, mTLS-terminate там, а сертификат прокидывают в приложение.
 
-Подойдёт любой прокси, который умеет передать клиентский сертификат: base64 DER в `X-Client-Cert-Der-B64` (у Caddy это `{http.request.tls.client.certificate_der_base64}`) или URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, у nginx `$ssl_client_escaped_cert`). Плюс маркерный заголовок `X-Certgate-Auth: mtls` - без него заголовку с сертификатом не верим, так что на публичных роутах в тот же бэкенд сноси оба заголовка. Для надёжности задай `TrustedProxies` (IP/CIDR своих прокси): тогда с чужих адресов заголовок с сертификатом игнорируется.
+Подойдёт любой прокси, который умеет передать клиентский сертификат: base64 DER в `X-Client-Cert-Der-B64` (у Caddy это `{http.request.tls.client.certificate_der_base64}`) или URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, у nginx `$ssl_client_escaped_cert`).
 
 ```go
 auth, _ := certgate.New(certgate.Config{
@@ -89,12 +90,12 @@ auth, _ := certgate.New(certgate.Config{
 	DefaultNext:      "/panel",
 	CookieDomain:     "example.com", // кука с auth.* должна доходить до example.com
 	ClientCertHeader: "X-Client-Cert-Der-B64",
-	TrustedProxies:   []string{"10.0.0.0/8", "127.0.0.1"},
+	TrustedProxies:   []string{"10.0.0.5"},
 	ClientIP:         certgate.ClientIPFromHeaders("X-Forwarded-For"),
 })
 ```
 
-Заголовку с сертификатом верим только при маркерном заголовке (и с `TrustedProxies`, если задано) - см. выше. Для nginx: `ClientCertFormat: certgate.CertFormatURLPEM`.
+**При обновлении** укажи в `TrustedProxies` адреса прокси, которые подключаются к приложению. Пустой список отключает приём сертификатов из заголовков. После проверки mTLS прокси должен сам выставлять сертификат и маркер `X-Certgate-Auth: mtls`, а на остальных маршрутах удалять оба заголовка. Используй `ClientIPFromHeaders` только если весь трафик идёт через прокси, который перезаписывает этот заголовок.
 
 ## Поддерживаемые токены
 
@@ -144,7 +145,7 @@ auth, _ := certgate.New(certgate.Config{
 - CSRF-токен привязан к ID сессии через HMAC и сравнивается за константное время; нужен в `CSRF()` и на логауте.
 - `next` проверяется: только локальные пути, open redirect исключён.
 - Лимит попыток входа с IP включён по умолчанию; `ClientIPFromHeaders` - только с заголовками, которые перезаписывает твой прокси.
-- Заголовку с сертификатом от прокси верим только вместе с маркерным заголовком (и с `TrustedProxies`, если задано); размер заголовка и куки ограничен, map'ы ограничены.
+- Заголовку с сертификатом от прокси верим только вместе с маркерным заголовком и только от прокси из `TrustedProxies`; размер заголовка и куки ограничен, map'ы ограничены.
 - ГОСТ-цепочки криптографически проверяются (цепочка, подпись, EKU, сроки) по CA-бандлу, если в нём есть ГОСТ-корень, включая смешанные цепочки (RSA/ECDSA-звено рядом с ГОСТ-звеньями).
 - Детали ошибок остаются в `Failure.Err` и аудите, клиенту не уходят.
 - `SecureHeaders()` - необязательная Gin-мидлварь с `no-store`, `nosniff`, `DENY`, `no-referrer`.
@@ -169,7 +170,7 @@ auth, _ := certgate.New(certgate.Config{
 | `NextParam` | `next` | |
 | `DefaultNext` | `/` | локальный путь |
 | `MarkerHeader` / `MarkerValue` | `X-Certgate-Auth` / `mtls` | маркер доверия от прокси |
-| `TrustedProxies` | любые | IP/CIDR, которым можно слать заголовок с сертификатом |
+| `TrustedProxies` | отключено | IP/CIDR, которым можно слать заголовок с сертификатом |
 | `ClientCertHeader` | `X-Client-Cert-Der-B64` | |
 | `ClientCertFormat` | `base64-der` | или `url-pem` |
 | `RateLimit` / `RateLimitWindow` | 30 / 1м | минус - выключить |

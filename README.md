@@ -36,7 +36,7 @@ Cookie: `HttpOnly`, `Secure`, `SameSite=Lax` (configurable), HMAC-SHA256, lives 
 
 ## Usage
 
-See [example/main.go](example/main.go) for a runnable direct-TLS server.
+See [example/main.go](example/main.go) for a runnable direct-TLS server. Set `CERTGATE_CA`, `CERTGATE_FP` and `CERTGATE_SECRET` (a random secret of at least 32 bytes). Provide the server certificate and key in `cert.pem` and `key.pem`.
 
 ```go
 ca, _ := certgate.LoadCAFile("jacarta-ca.pem")
@@ -53,6 +53,7 @@ if err != nil {
 }
 
 r := gin.Default()
+r.Use(certgate.SecureHeaders())
 auth.RegisterRoutes(r)
 
 r.GET("/panel", auth.Require(), func(c *gin.Context) {
@@ -76,7 +77,7 @@ openssl x509 -in client.cer -inform DER -noout -fingerprint -sha256
 
 Browsers offer a client cert only on a host that explicitly asks for one. If your site sits behind Cloudflare or a CDN, the proxy never sees the token - so put login on a separate DNS-only host on another port, terminate mTLS there, and forward the cert to your app.
 
-Any proxy that can pass the client cert works: send it as base64 DER (`X-Client-Cert-Der-B64`, e.g. Caddy's `{http.request.tls.client.certificate_der_base64}`) or URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, nginx `$ssl_client_escaped_cert`). Also add the marker header `X-Certgate-Auth: mtls` - the cert header is trusted only with it, so strip both headers on public routes that proxy to the same backend. For extra safety set `TrustedProxies` (IPs/CIDRs of your proxies): the cert header is then ignored from any other address.
+Any proxy that can pass the client cert works: send it as base64 DER (`X-Client-Cert-Der-B64`, e.g. Caddy's `{http.request.tls.client.certificate_der_base64}`) or URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, nginx `$ssl_client_escaped_cert`).
 
 ```go
 auth, _ := certgate.New(certgate.Config{
@@ -89,12 +90,12 @@ auth, _ := certgate.New(certgate.Config{
 	DefaultNext:     "/panel",
 	CookieDomain:    "example.com", // cookie set on auth.* must reach example.com
 	ClientCertHeader: "X-Client-Cert-Der-B64",
-	TrustedProxies:  []string{"10.0.0.0/8", "127.0.0.1"},
+	TrustedProxies:  []string{"10.0.0.5"},
 	ClientIP:        certgate.ClientIPFromHeaders("X-Forwarded-For"),
 })
 ```
 
-The cert header is trusted only with the marker header (and from `TrustedProxies` when set) - see above. Example for nginx: `ClientCertFormat: certgate.CertFormatURLPEM`.
+**Upgrading** requires setting `TrustedProxies` to the addresses of the proxies connecting to the app when forwarding certificates. An empty list disables certificate headers. After mTLS verification, the proxy must overwrite the certificate and marker (`X-Certgate-Auth: mtls`) headers and strip both on other routes. Use `ClientIPFromHeaders` only if all traffic goes through a proxy that overwrites that header.
 
 ## Supported tokens
 
@@ -144,7 +145,7 @@ One thing to keep in mind: OpenVPN with GOST keys (CryptoPro/OpenSSL GOST engine
 - CSRF token is tied to the session ID via HMAC and compared in constant time; required by `CSRF()` and logout.
 - `next` is validated: only local absolute paths, no open redirects.
 - Per-IP login rate limit on by default; use `ClientIPFromHeaders` only with headers your proxy overwrites.
-- Proxy cert header is trusted only together with the marker header (and from `TrustedProxies` if set); header and cookie sizes are capped, maps are bounded.
+- Proxy cert header is trusted only together with the marker header and only from `TrustedProxies`; header and cookie sizes are capped, maps are bounded.
 - GOST chains are cryptographically verified (chain, signature, EKU, dates) against the CA bundle when a GOST root is present, including mixed chains (RSA/ECDSA link next to GOST links).
 - Raw error details stay in `Failure.Err` / audit events, never in the client response.
 - `SecureHeaders()` is an optional Gin middleware with `no-store`, `nosniff`, `DENY`, `no-referrer`.
@@ -169,7 +170,7 @@ Found a bug? See [SECURITY.md](SECURITY.md).
 | `NextParam` | `next` | |
 | `DefaultNext` | `/` | local path |
 | `MarkerHeader` / `MarkerValue` | `X-Certgate-Auth` / `mtls` | proxy trust marker |
-| `TrustedProxies` | any | IPs/CIDRs allowed to send the cert header |
+| `TrustedProxies` | disabled | IPs/CIDRs allowed to send the cert header |
 | `ClientCertHeader` | `X-Client-Cert-Der-B64` | |
 | `ClientCertFormat` | `base64-der` | or `url-pem` |
 | `RateLimit` / `RateLimitWindow` | 30 / 1m | negative disables |
