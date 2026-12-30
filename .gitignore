@@ -1,0 +1,10 @@
+# binaries / local env
+certgate.exe
+*.exe
+.env
+.env.*
+
+# ide / os
+.idea/
+.vscode/
+.DS_Store

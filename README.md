@@ -1,0 +1,150 @@
+# certgate
+
+Client-certificate (mTLS) login for Gin — built for JaCarta tokens.
+
+[English](README.md) | [Русский](README.ru.md)
+
+[![ci](https://github.com/zoi1op/certgate/actions/workflows/ci.yml/badge.svg)](https://github.com/zoi1op/certgate/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/zoi1op/certgate.svg)](https://pkg.go.dev/github.com/zoi1op/certgate)
+[![Go Report Card](https://goreportcard.com/badge/github.com/zoi1op/certgate)](https://goreportcard.com/report/github.com/zoi1op/certgate)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+It checks the certificate chain against your CA bundle, pins the leaf certificate by SHA-256, and issues a stateless HMAC-signed session cookie. No database, no sessions to store.
+
+## Install
+
+```sh
+go get github.com/zoi1op/certgate
+```
+
+Go 1.23+, CI runs on 1.25, 1.26 and 1.27.
+
+## What you get
+
+- `GET /auth/login` — reads the client cert, verifies chain + fingerprint, sets the cookie and redirects `303` to `next`
+- `POST /auth/logout` — needs the CSRF token, clears the cookie
+- `Require()` — redirects browsers to the login URL with `next`
+- `RequireAPI()` — `401 {"error":"unauthorized"}` for APIs
+- `CSRF()` — checks `X-CSRF-Token` header or `csrf` form field
+- Per-IP rate limit on login (30/min by default)
+- Audit events via `OnEvent`
+- Open-redirect-safe `next`
+
+Cookie: `HttpOnly`, `Secure`, `SameSite=Lax`, HMAC-SHA256, lives for 12h max and never longer than the cert itself. Removing a fingerprint from `Allowed` kills its sessions immediately.
+
+## Usage
+
+See [example/main.go](example/main.go) for a runnable direct-TLS server.
+
+```go
+ca, _ := certgate.LoadCAFile("jacarta-ca.pem")
+
+auth, err := certgate.New(certgate.Config{
+	CA: ca,
+	Allowed: []certgate.PinnedCert{
+		{SHA256: "f0b6...7fcb", Label: "my token"},
+	},
+	SessionSecret: []byte(os.Getenv("SESSION_SECRET")), // >= 32 bytes
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+r := gin.Default()
+auth.RegisterRoutes(r)
+
+r.GET("/panel", auth.Require(), func(c *gin.Context) {
+	s, _ := certgate.SessionFrom(c)
+	c.String(200, "hi %s", s.CommonName)
+})
+
+r.GET("/api/me", auth.RequireAPI(), func(c *gin.Context) {
+	s, _ := certgate.SessionFrom(c)
+	c.JSON(200, gin.H{"user": s.CommonName, "csrf": auth.CSRFToken(s)})
+})
+```
+
+Get the fingerprint of a cert:
+
+```sh
+openssl x509 -in client.cer -inform DER -noout -fingerprint -sha256
+```
+
+## Behind a reverse proxy (recommended for JaCarta)
+
+Browsers offer a client cert only on a host that explicitly asks for one. If your site sits behind Cloudflare or a CDN, the proxy never sees the token — so put login on a separate DNS-only host on another port, terminate mTLS there, and forward the cert to your app.
+
+Any proxy that can pass the client cert works: send it as base64 DER (`X-Client-Cert-Der-B64`, e.g. Caddy's `{http.request.tls.client.certificate_der_base64}`) or URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, nginx `$ssl_client_escaped_cert`). Also add the marker header `X-Certgate-Auth: mtls` — the cert header is trusted only with it, so strip both headers on public routes that proxy to the same backend.
+
+```go
+auth, _ := certgate.New(certgate.Config{
+	CA:              ca,
+	Allowed:         allowed,
+	SessionSecret:   secret,
+	LoginPath:       "/auth",
+	LogoutPath:      "/logout",
+	LoginBaseURL:    "https://auth.example.com:8443",
+	DefaultNext:     "/panel",
+	CookieDomain:    "example.com", // cookie set on auth.* must reach example.com
+	ClientCertHeader: "X-Client-Cert-Der-B64",
+	ClientIP:        certgate.ClientIPFromHeaders("X-Forwarded-For"),
+})
+```
+
+The cert header is trusted only with the marker header — see above. Example for nginx: `ClientCertFormat: certgate.CertFormatURLPEM`.
+
+## Supported tokens
+
+The library only cares about the X.509 certificate the browser sends, so the token model doesn't matter. Tested/expected to work with the whole JaCarta line:
+
+- **JaCarta PKI, PKI/BIO, PKI/WebPass, PKI/Flash, PRO, LT, WebPass, U2F, SF, SF/ГОСТ, NFC**
+- **JaCarta-2 ГОСТ, JaCarta-2 PKI/ГОСТ, JaCarta-2 SE, JaCarta-2 PKI/BIO/ГОСТ, JaCarta-2 SF, JaCarta-2 PRO/ГОСТ, JaCarta-2 ГОСТ NFC**
+- **JaCarta-3 PKI, JaCarta-3 PKI/ГОСТ, JaCarta-3 ГОСТ, JaCarta-3 SE, JaCarta-3 NFC variants**
+- **JaCarta SecurBIO / JaCarta PKI/SecurBIO** (biometric USB token with a built-in scanner), **Aladdin LiveOffice**, **JaCarta Virtual Token**
+
+Biometrics (PKI/BIO, PKI/BIO/ГОСТ, SecurBIO) work transparently: fingerprint or PIN unlocks the token inside the device, and only then does the certificate appear in the browser. No app-side changes needed — the library just receives the cert and verifies it.
+
+RSA and ECDSA certificates (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) are verified fully against the CA bundle. GOST 34.10-2012/2018 certificates (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) can't be checked by Go's `crypto/x509`, so for those the library checks the validity dates and relies on the pinned SHA-256 fingerprint.
+
+Works in Chrome/Edge on Windows with JaCarta CSP or CryptoPro CSP, and on Linux/macOS through p11-kit/OpenSC (tokens are CCID, no driver needed). The cert needs `clientAuth` EKU.
+
+## Security
+
+- Session cookie is HMAC-SHA256 signed, `HttpOnly`, `Secure`, `SameSite=Lax`; TTL ≤ 12h and never longer than the cert.
+- Removing a fingerprint from `Allowed` kills its sessions at once; changing `SessionSecret` kills all.
+- Logout is stateless (cookie is just cleared): a copied cookie stays valid until expiry, so keep TTL short or rotate the secret.
+- CSRF token is tied to the session ID via HMAC and compared in constant time; required by `CSRF()` and logout.
+- `next` is validated: only local absolute paths, no open redirects.
+- Per-IP login rate limit on by default; use `ClientIPFromHeaders` only with headers your proxy overwrites.
+- Proxy cert header is trusted only together with the marker header; header and cookie sizes are capped.
+- Raw error details stay in `Failure.Err` / audit events, never in the client response.
+- `SecureHeaders()` is an optional Gin middleware with `no-store`, `nosniff`, `DENY`, `no-referrer`.
+
+## Config
+
+| Field | Default | |
+|---|---|---|
+| `CA` | — | trusted CA bundle (required) |
+| `Allowed` | — | pinned leaf SHA-256 list (required) |
+| `SessionSecret` | — | HMAC key, ≥ 32 bytes (required) |
+| `SessionTTL` | 12h | session lifetime |
+| `CookieName` | `certgate_session` | |
+| `CookieDomain` | host-only | e.g. `example.com` |
+| `CookiePath` | `/` | |
+| `AllowInsecureHTTP` | false | drop `Secure` for local http |
+| `LoginPath` / `LogoutPath` | `/auth/login`, `/auth/logout` | |
+| `LoginBaseURL` | same host | e.g. `https://auth.example.com:8443` |
+| `NextParam` | `next` | |
+| `DefaultNext` | `/` | local path |
+| `MarkerHeader` / `MarkerValue` | `X-Certgate-Auth` / `mtls` | proxy trust marker |
+| `ClientCertHeader` | `X-Client-Cert-Der-B64` | |
+| `ClientCertFormat` | `base64-der` | or `url-pem` |
+| `RateLimit` / `RateLimitWindow` | 30 / 1m | negative disables |
+| `ClientIP` | `RemoteAddr` | |
+| `FailureHandler` | JSON | |
+| `SuccessHandler` | `303` to `next` | |
+| `OnEvent` | — | audit hook |
+
+## License
+
+[MIT](LICENSE)

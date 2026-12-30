@@ -1,0 +1,207 @@
+package certgate
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+// CA — разобранный бандл CA: самоподписанные корни + промежуточные.
+type CA struct {
+	roots         *x509.CertPool
+	intermediates *x509.CertPool
+}
+
+// LoadCAFile читает PEM с корнем и промежуточными CA, которые выдают клиентские сертификаты.
+func LoadCAFile(path string) (*CA, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("certgate: read CA file: %w", err)
+	}
+	return ParseCA(data)
+}
+
+// ParseCA разбирает PEM-бандл. Самоподписанные CA идут в корни, остальные — в промежуточные.
+func ParseCA(pemBytes []byte) (*CA, error) {
+	roots := x509.NewCertPool()
+	intermediates := x509.NewCertPool()
+	rootCount := 0
+	rest := pemBytes
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("certgate: parse CA certificate: %w", err)
+		}
+		if !cert.IsCA {
+			return nil, errors.New("certgate: CA bundle contains a non-CA certificate")
+		}
+		if cert.CheckSignatureFrom(cert) == nil {
+			roots.AddCert(cert)
+			rootCount++
+		} else {
+			intermediates.AddCert(cert)
+		}
+	}
+	if rootCount == 0 {
+		return nil, errors.New("certgate: CA bundle has no self-signed root certificate")
+	}
+	return &CA{roots: roots, intermediates: intermediates}, nil
+}
+
+func fingerprint(cert *x509.Certificate) string {
+	sum := sha256.Sum256(cert.Raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeFingerprint(s string) string {
+	s = strings.ToLower(s)
+	var b strings.Builder
+	b.Grow(64)
+	for _, r := range s {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func (a *Authenticator) allowedFor(fp string) (PinnedCert, bool) {
+	fp = normalizeFingerprint(fp)
+	for _, p := range a.allowed {
+		if subtle.ConstantTimeCompare([]byte(p.SHA256), []byte(fp)) == 1 {
+			return p, true
+		}
+	}
+	return PinnedCert{}, false
+}
+
+// clientCertificate достаёт лист сертификата. Заголовку прокси верим только
+// с маркером, иначе берём сертификат из прямого TLS-соединения.
+func (a *Authenticator) clientCertificate(r *http.Request) *x509.Certificate {
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get(a.cfg.MarkerHeader)), []byte(a.cfg.MarkerValue)) == 1 {
+		raw := strings.TrimSpace(r.Header.Get(a.cfg.ClientCertHeader))
+		if raw == "" || len(raw) > maxCertHeaderLen {
+			return nil
+		}
+		var der []byte
+		switch a.cfg.ClientCertFormat {
+		case CertFormatURLPEM:
+			decoded, err := url.PathUnescape(raw)
+			if err != nil {
+				return nil
+			}
+			block, _ := pem.Decode([]byte(decoded))
+			if block == nil || block.Type != "CERTIFICATE" {
+				return nil
+			}
+			der = block.Bytes
+		default:
+			// Неразвёрнутый плейсхолдер Caddy = сертификата не было.
+			if strings.HasPrefix(raw, "{") {
+				return nil
+			}
+			compact := strings.Join(strings.Fields(raw), "")
+			b, err := base64.StdEncoding.DecodeString(compact)
+			if err != nil {
+				b, err = base64.RawStdEncoding.DecodeString(compact)
+				if err != nil {
+					return nil
+				}
+			}
+			der = b
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil
+		}
+		return cert
+	}
+	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		return r.TLS.PeerCertificates[0]
+	}
+	return nil
+}
+
+// maxCertHeaderLen — сертификат в заголовке не должен быть больше 16 КБ.
+const maxCertHeaderLen = 16 << 10
+
+func (a *Authenticator) verifyChain(r *http.Request, leaf *x509.Certificate) error {
+	now := a.now()
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return errors.New("certgate: certificate is not valid at the current time")
+	}
+	inter := a.cfg.CA.intermediates.Clone()
+	if r.TLS != nil {
+		for _, c := range r.TLS.PeerCertificates {
+			if c != nil && len(c.Raw) > 0 && !bytes.Equal(c.Raw, leaf.Raw) {
+				inter.AddCert(c)
+			}
+		}
+	}
+	_, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         a.cfg.CA.roots,
+		Intermediates: inter,
+		CurrentTime:   now,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	// ГОСТ-сертификаты (JaCarta-2 ГОСТ, PKI/ГОСТ, SE, 3 ГОСТ) Go проверить не умеет:
+	// ошибка неизвестного алгоритма. Тогда хватает пина отпечатка и срока действия.
+	if err != nil && errors.Is(err, x509.ErrUnsupportedAlgorithm) {
+		return nil
+	}
+	return err
+}
+
+func (a *Authenticator) certificateInfo(leaf *x509.Certificate) CertificateInfo {
+	fp := fingerprint(leaf)
+	info := CertificateInfo{
+		CommonName:       leaf.Subject.CommonName,
+		IssuerCommonName: leaf.Issuer.CommonName,
+		SerialNumber:     strings.ToUpper(leaf.SerialNumber.Text(16)),
+		Fingerprint:      fp,
+		NotBefore:        leaf.NotBefore.UTC(),
+		NotAfter:         leaf.NotAfter.UTC(),
+	}
+	if p, ok := a.allowedFor(fp); ok {
+		info.Label = p.Label
+	}
+	return info
+}
+
+func (a *Authenticator) certificateInfoFromSession(s Session) CertificateInfo {
+	info := CertificateInfo{
+		CommonName:       s.CommonName,
+		IssuerCommonName: s.Issuer,
+		SerialNumber:     s.SerialNumber,
+		Fingerprint:      s.Fingerprint,
+	}
+	if s.CertNotBefore > 0 {
+		info.NotBefore = time.Unix(s.CertNotBefore, 0).UTC()
+	}
+	if s.CertNotAfter > 0 {
+		info.NotAfter = time.Unix(s.CertNotAfter, 0).UTC()
+	}
+	if p, ok := a.allowedFor(s.Fingerprint); ok {
+		info.Label = p.Label
+	}
+	return info
+}
