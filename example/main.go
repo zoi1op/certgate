@@ -1,5 +1,3 @@
-//go:build ignore
-
 // Пример: Gin-приложение, куда пускает только владелец сертификата.
 // Запуск: CERTGATE_CA=ca.pem CERTGATE_FP=<sha256> go run example/main.go
 package main
