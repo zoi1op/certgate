@@ -51,7 +51,7 @@ func newRateLimiter(limit int, window time.Duration, now func() time.Time) *rate
 	}
 }
 
-// allow records one attempt for key and reports whether it is within the limit.
+// allow учитывает попытку входа и проверяет лимит.
 // Отрицательный лимит отключает проверку.
 func (l *rateLimiter) allow(key string) bool {
 	if l == nil || l.limit < 0 {

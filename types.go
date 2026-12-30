@@ -217,8 +217,11 @@ type Config struct {
 	// OnEvent - аудит входов/выходов.
 	OnEvent func(Event)
 
+	// Metrics получает результат и длительность каждой проверки.
 	Metrics Metrics
-	Tracer  Tracer
+
+	// Tracer добавляет проверки в трассу запроса.
+	Tracer Tracer
 }
 
 // Форматы заголовка с сертификатом.

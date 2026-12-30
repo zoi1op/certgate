@@ -17,6 +17,7 @@ import (
 	"github.com/zoi1op/certgate"
 )
 
+// MaxAge задаёт допустимый возраст снимка OpenVPN.
 const MaxAge = 5 * time.Second
 
 var errInactive = errors.New("openvpn: no matching active connection")
@@ -132,6 +133,7 @@ func ReadStatus(ctx context.Context, path string) (int64, map[netip.Addr]Connect
 	return parseStatus(ctx, string(data), time.Now())
 }
 
+// Connection хранит имя клиента и время подключения в Unix-секундах.
 type Connection struct {
 	Name  string
 	Since int64

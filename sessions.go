@@ -36,6 +36,7 @@ type SessionManager interface {
 	RevokeByFingerprint(ctx context.Context, fingerprint string) error
 }
 
+// ErrSessionLimit означает, что пользователь исчерпал лимит сессий.
 var ErrSessionLimit = errors.New("certgate: session limit reached")
 
 // LimitedSessionManager проверяет лимит и создаёт запись за одну операцию.
@@ -61,14 +62,17 @@ type MemorySessions struct {
 	nextCleanup int64
 }
 
+// NewMemorySessions создаёт пустое хранилище в памяти процесса.
 func NewMemorySessions() *MemorySessions {
 	return &MemorySessions{items: make(map[string]SessionRecord)}
 }
 
+// Register добавляет сессию без проверки лимита пользователя.
 func (m *MemorySessions) Register(ctx context.Context, record SessionRecord) error {
 	return m.RegisterLimited(ctx, record, 0)
 }
 
+// RegisterLimited проверяет лимит и добавляет сессию под одной блокировкой.
 func (m *MemorySessions) RegisterLimited(ctx context.Context, record SessionRecord, limit int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -108,6 +112,7 @@ func (m *MemorySessions) RegisterLimited(ctx context.Context, record SessionReco
 	return nil
 }
 
+// Active сверяет запись и срок действия сессии.
 func (m *MemorySessions) Active(ctx context.Context, record SessionRecord) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -118,6 +123,7 @@ func (m *MemorySessions) Active(ctx context.Context, record SessionRecord) (bool
 	return ok && current == record && current.ExpiresAt > time.Now().Unix(), nil
 }
 
+// List возвращает активные сессии пользователя от новых к старым.
 func (m *MemorySessions) List(ctx context.Context, userID string) ([]SessionRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -135,6 +141,7 @@ func (m *MemorySessions) List(ctx context.Context, userID string) ([]SessionReco
 	return out, nil
 }
 
+// Revoke завершает одну сессию по ID.
 func (m *MemorySessions) Revoke(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -145,6 +152,7 @@ func (m *MemorySessions) Revoke(ctx context.Context, id string) error {
 	return nil
 }
 
+// RevokeAll завершает все сессии пользователя.
 func (m *MemorySessions) RevokeAll(ctx context.Context, userID string) error {
 	if strings.TrimSpace(userID) == "" {
 		return errors.New("certgate: empty user ID")
@@ -152,6 +160,7 @@ func (m *MemorySessions) RevokeAll(ctx context.Context, userID string) error {
 	return m.remove(ctx, func(s SessionRecord) bool { return s.UserID == userID })
 }
 
+// RevokeByFingerprint завершает сессии с указанным отпечатком сертификата.
 func (m *MemorySessions) RevokeByFingerprint(ctx context.Context, fp string) error {
 	fp, ok := NormalizeFingerprint(fp)
 	if !ok {

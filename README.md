@@ -13,6 +13,83 @@ Client-certificate (mTLS) login for Gin - built for JaCarta tokens.
 
 Certgate checks the certificate chain against your CA bundle, checks access by SHA-256 fingerprint and issues an HMAC-signed session cookie. By default it needs no database.
 
+## Install
+
+```sh
+go get github.com/zoi1op/certgate
+```
+
+Go 1.25+, CI runs on 1.25, 1.26 and 1.27.
+
+## Quick start
+
+### Run the Gin example
+
+From a checkout of this repository, run the [HTTPS example tests](example/main_test.go) with temporary certificates. The [OpenVPN test](example/vpn_test.go) uses a local status file and simulated hook events. No hardware token, VPN server or Redis instance is needed.
+
+```sh
+go test -v ./example
+```
+
+To run [the server](example/main.go) with your own certificates, put the server certificate in `cert.pem` and its private key in `key.pem` in the working directory. Use a server certificate valid for the address you open. The client private key stays on the token or client.
+
+```sh
+export CERTGATE_CA=ca.pem
+export CERTGATE_FP="$(openssl x509 -in client.pem -noout -fingerprint -sha256 | cut -d= -f2)"
+export CERTGATE_SECRET="$(openssl rand -hex 32)"
+go run ./example
+```
+
+`CERTGATE_CA` is the PEM bundle that issued the client certificate. For a DER file, use `-inform DER -in client.cer` in the fingerprint command. The shell command generates a fresh secret for local testing. Use a persistent random secret of at least 32 bytes across application instances.
+
+Open `https://127.0.0.1:8443/panel` and select the client certificate. Override the listen address with `CERTGATE_ADDR`. The example keeps up to three active sessions per certificate in memory. A fourth login returns HTTP 409.
+
+- `GET /api/me` returns the display name and CSRF token. Include the session cookie on each POST and pass the token in the `X-CSRF-Token` header.
+- `POST /auth/logout` ends the current session. The redirect to `/` returns a login URL.
+- With direct TLS, `POST /api/sessions/revoke-all` ends all sessions for this certificate. If the last certificate check is two minutes old or older, send `POST /auth/confirm` with the same certificate, keep the updated cookie and retry.
+
+### Add Certgate to an existing Gin router
+
+Import `github.com/zoi1op/certgate`. This snippet assumes an existing Gin router `r` and a TLS listener configured with `ClientAuth: tls.RequestClientCert`. The [full example](example/main.go) includes the TLS settings.
+
+```go
+ca, err := certgate.LoadCAFile(os.Getenv("CERTGATE_CA"))
+if err != nil {
+    log.Fatal(err)
+}
+cfg := certgate.Config{
+    CA:            ca,
+    Allowed:       []certgate.PinnedCert{{SHA256: os.Getenv("CERTGATE_FP")}},
+    SessionSecret: []byte(os.Getenv("CERTGATE_SECRET")),
+}
+auth, err := certgate.New(cfg)
+if err != nil {
+    log.Fatal(err)
+}
+
+r.Use(certgate.SecureHeaders())
+auth.RegisterRoutes(r)
+r.GET("/api/me", auth.RequireAPI(), func(c *gin.Context) {
+    s, _ := certgate.SessionFrom(c)
+    c.JSON(http.StatusOK, gin.H{"user": s.CommonName, "csrf": auth.CSRFToken(s)})
+})
+```
+
+## What you get
+
+- `GET /auth/login` - reads the client cert, verifies chain + fingerprint, sets the cookie and redirects `303` to `next`
+- `POST /auth/logout` - needs the CSRF token, clears the cookie and revokes the session ID
+- `Require()` - redirects browsers to the login URL with `next`
+- `RequireAPI()` - `401 {"error":"unauthorized"}` for APIs
+- `CSRF()` - checks `X-CSRF-Token` header or `csrf` form field
+- Per-IP rate limit on login (30/min by default)
+- Audit events via `OnEvent`
+- Open-redirect-safe `next`
+
+Cookie: `HttpOnly`, `Secure`, `SameSite=Lax` (configurable), HMAC-SHA256, lasts 12 hours by default and never longer than the cert itself. Removing a fingerprint from `Allowed` kills its sessions immediately, logout revokes the session ID.
+
+## Optional features
+
 ### Access, identity and session management
 
 Enable the parts you need before calling `certgate.New`. In this example `directory` is your application's existing employee directory.
@@ -123,7 +200,7 @@ Use `certgate.SessionFromContext(ctx)` for session metadata. For `/who` or `me`,
 
 ### Optional VPN SSO
 
-Set `Config.VPN` to require an active, certificate-authenticated VPN connection instead of requesting the client certificate in the browser. The [OpenVPN provider and setup guide](providers/openvpn/README.md) cover one server with a routed IPv4 pool. The [example](example/main.go) enables this mode with `CERTGATE_VPN_DIR`, `CERTGATE_VPN_POOL` and `CERTGATE_VPN_CERT` in addition to the usual settings. Server-side hooks are required. Shared NAT and multi-user clients are unsuitable.
+Set `Config.VPN` to require an active, certificate-authenticated VPN connection instead of requesting the client certificate in the browser. The [OpenVPN provider and setup guide](providers/openvpn/README.md) cover one server with a routed IPv4 pool. The [example](example/main.go) enables this mode with `CERTGATE_VPN_DIR`, `CERTGATE_VPN_POOL` and `CERTGATE_VPN_CERT` in addition to the usual settings. Set `CERTGATE_ADDR` to an address reachable from the VPN. The example disables the confirmation and bulk revocation routes in this mode. Server-side hooks are required. Shared NAT and multi-user clients are unsuitable.
 
 ### Optional token presence check
 
@@ -148,66 +225,6 @@ Checks run on requests. To detect removal and reinsertion between requests, the 
 
 Use [redisstore](redisstore/README.md) with an existing `go-redis/v9` client to share logout across instances. VPN is optional. Pass the result of `redisstore.New(rdb, "corp:portal:prod")` to `Config.Revocations` after checking the error. To share OpenVPN connections, use `store.OpenVPN(leaves...)` and the Redis server hooks. The default in-memory store and local OpenVPN provider need no Redis connection.
 
-## Install
-
-```sh
-go get github.com/zoi1op/certgate
-```
-
-Go 1.25+, CI runs on 1.25, 1.26 and 1.27.
-
-## What you get
-
-- `GET /auth/login` - reads the client cert, verifies chain + fingerprint, sets the cookie and redirects `303` to `next`
-- `POST /auth/logout` - needs the CSRF token, clears the cookie and revokes the session ID
-- `Require()` - redirects browsers to the login URL with `next`
-- `RequireAPI()` - `401 {"error":"unauthorized"}` for APIs
-- `CSRF()` - checks `X-CSRF-Token` header or `csrf` form field
-- Per-IP rate limit on login (30/min by default)
-- Audit events via `OnEvent`
-- Open-redirect-safe `next`
-
-Cookie: `HttpOnly`, `Secure`, `SameSite=Lax` (configurable), HMAC-SHA256, lives for 12h max and never longer than the cert itself. Removing a fingerprint from `Allowed` kills its sessions immediately, logout revokes the session ID.
-
-## Usage
-
-See [example/main.go](example/main.go) for a runnable direct-TLS server. Set `CERTGATE_CA`, `CERTGATE_FP` and `CERTGATE_SECRET` (a random secret of at least 32 bytes). Provide the server certificate and key in `cert.pem` and `key.pem`.
-
-```go
-ca, _ := certgate.LoadCAFile("jacarta-ca.pem")
-
-auth, err := certgate.New(certgate.Config{
-	CA: ca,
-	Allowed: []certgate.PinnedCert{
-		{SHA256: "f0b6...7fcb", Label: "my token"},
-	},
-	SessionSecret: []byte(os.Getenv("SESSION_SECRET")), // >= 32 bytes
-})
-if err != nil {
-	log.Fatal(err)
-}
-
-r := gin.Default()
-r.Use(certgate.SecureHeaders())
-auth.RegisterRoutes(r)
-
-r.GET("/panel", auth.Require(), func(c *gin.Context) {
-	s, _ := certgate.SessionFrom(c)
-	c.String(200, "hi %s", s.CommonName)
-})
-
-r.GET("/api/me", auth.RequireAPI(), func(c *gin.Context) {
-	s, _ := certgate.SessionFrom(c)
-	c.JSON(200, gin.H{"user": s.CommonName, "csrf": auth.CSRFToken(s)})
-})
-```
-
-Get the fingerprint of a cert:
-
-```sh
-openssl x509 -in client.cer -inform DER -noout -fingerprint -sha256
-```
-
 ## Behind a reverse proxy (recommended for JaCarta)
 
 Browsers offer a client cert only on a host that explicitly asks for one. If your site sits behind Cloudflare or a CDN, the proxy never sees the token - so put login on a separate DNS-only host on another port, terminate mTLS there, and forward the cert to your app.
@@ -215,7 +232,7 @@ Browsers offer a client cert only on a host that explicitly asks for one. If you
 Any proxy that can pass the client cert works: send it as base64 DER (`X-Client-Cert-Der-B64`, e.g. Caddy's `{http.request.tls.client.certificate_der_base64}`) or URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, nginx `$ssl_client_escaped_cert`).
 
 ```go
-auth, _ := certgate.New(certgate.Config{
+auth, err := certgate.New(certgate.Config{
 	CA:              ca,
 	Allowed:         allowed,
 	SessionSecret:   secret,
@@ -228,6 +245,10 @@ auth, _ := certgate.New(certgate.Config{
 	TrustedProxies:  []string{"10.0.0.5"},
 	ClientIP:        certgate.ClientIPFromHeaders("X-Forwarded-For"),
 })
+if err != nil {
+    return err
+}
+auth.RegisterRoutes(router)
 ```
 
 **Upgrading** requires setting `TrustedProxies` to the addresses of the proxies connecting to the app when forwarding certificates. An empty list disables certificate headers. After mTLS verification, the proxy must overwrite the certificate and marker (`X-Certgate-Auth: mtls`) headers and strip both on other routes. Use `ClientIPFromHeaders` only if all traffic goes through a proxy that overwrites that header.
@@ -246,7 +267,7 @@ Biometrics (PKI/BIO, PKI/BIO/GOST, SecurBIO) work transparently: fingerprint or 
 RSA and ECDSA certificates (JaCarta PKI, PKI/GOST, SE, 3 PKI/GOST…) are verified fully against the CA bundle with Go's `crypto/x509`. GOST 34.10-2001/2012-256/512 certificates (JaCarta-2 GOST, JaCarta-3 GOST…) are verified against the same CA bundle too: chain, signature, validity dates and `clientAuth` EKU (256-bit leaf signed by a 512-bit CA works). This uses [go-gostcrypto](https://github.com/tarantool/go-gostcrypto) (`x509gost`), pure Go, no cgo and no CryptoPro needed. Mixed chains also work (e.g. RSA root -> GOST intermediate -> GOST leaf): every link is checked by its own algorithm, with the issuer taken from the CA bundle or the TLS chain. If there is no GOST root in the bundle and no issuer can be found at all, the library falls back to the pinned SHA-256 fingerprint, the leaf dates and the `clientAuth` EKU check. `Config.VerifyChain` still replaces the built-in check (the leaf dates are checked first):
 
 ```go
-auth, _ := certgate.New(certgate.Config{
+auth, err := certgate.New(certgate.Config{
 	CA:            ca,
 	Allowed:       allowed,
 	SessionSecret: secret,
@@ -255,6 +276,10 @@ auth, _ := certgate.New(certgate.Config{
 		return verifyGOST(leaf, cas)
 	},
 })
+if err != nil {
+    return err
+}
+auth.RegisterRoutes(router)
 ```
 
 `LoadCAFiles` merges several CA files (e.g. OpenVPN CA + corporate CA).
@@ -273,7 +298,7 @@ One thing to keep in mind: OpenVPN with GOST keys (CryptoPro/OpenSSL GOST engine
 
 ## Security
 
-- Session cookie is HMAC-SHA256 signed, `HttpOnly`, `Secure`, `SameSite=Lax`; TTL ≤ 12h and never longer than the cert. Supports `__Host-`/`__Secure-` cookie prefixes and `SameSite` setting.
+- Session cookie is HMAC-SHA256 signed, `HttpOnly`, `Secure`, `SameSite=Lax`; default TTL of 12h and never longer than the cert. Supports `__Host-`/`__Secure-` cookie prefixes and `SameSite` setting.
 - Removing a fingerprint from `Allowed` kills its sessions at once; changing `SessionSecret` kills all.
 - Logout revokes the session ID (`MemoryRevocations` by default, or pass a shared `RevocationStore` for multiple instances), so a copied cookie dies right after logout.
 - Fingerprints in `Allowed` are strictly validated (64 hex chars, optional `:`/`-`/spaces), junk is rejected at startup.
@@ -301,6 +326,7 @@ Found a bug? See [SECURITY.md](SECURITY.md).
 | `Metrics` / `Tracer` | disabled | application metrics and tracing adapters |
 | `SessionSecret` | - | HMAC key, ≥ 32 bytes (required) |
 | `SessionTTL` | 12h | session lifetime |
+| `VPN` | disabled | VPN provider and client networks |
 | `Presence` | disabled | optional token presence provider |
 | `PresenceTimeout` | 2s | context deadline for each check |
 | `CookieName` | `certgate_session` | |
@@ -327,6 +353,7 @@ Found a bug? See [SECURITY.md](SECURITY.md).
 ## Testing
 
 ```sh
+go test -run ^Example ./...  # GoDoc examples
 go test ./...            # regular tests, no external tools
 go test -race ./...
 ```

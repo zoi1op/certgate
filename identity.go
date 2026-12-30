@@ -16,8 +16,10 @@ type AccessProvider interface {
 	Allowed(ctx context.Context, cert CertificateInfo) (bool, error)
 }
 
+// AccessFunc оборачивает функцию проверки доступа.
 type AccessFunc func(context.Context, CertificateInfo) (bool, error)
 
+// Allowed проверяет, разрешён ли вход с этим сертификатом.
 func (f AccessFunc) Allowed(ctx context.Context, cert CertificateInfo) (bool, error) {
 	return f(ctx, cert)
 }
@@ -27,13 +29,15 @@ type IdentityProvider interface {
 	Resolve(ctx context.Context, cert CertificateInfo) (Identity, error)
 }
 
+// IdentityFunc оборачивает функцию поиска сотрудника.
 type IdentityFunc func(context.Context, CertificateInfo) (Identity, error)
 
+// Resolve ищет сотрудника по сертификату.
 func (f IdentityFunc) Resolve(ctx context.Context, cert CertificateInfo) (Identity, error) {
 	return f(ctx, cert)
 }
 
-// В куку попадает только ID. Остальные поля живут до конца запроса.
+// Identity содержит профиль сотрудника. В куку попадает только ID.
 type Identity struct {
 	ID          string `json:"id"`
 	Username    string `json:"username,omitempty"`

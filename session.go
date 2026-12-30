@@ -61,7 +61,7 @@ func (a *Authenticator) sign(payload []byte) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// encodeSession: base64url(json).base64url(hmac)
+// encodeSession кодирует данные и подпись в base64url.
 func (a *Authenticator) encodeSession(s Session) (string, error) {
 	raw, err := json.Marshal(s)
 	if err != nil {

@@ -16,6 +16,7 @@ type PresenceProvider interface {
 // PresenceFunc позволяет передать обычную функцию.
 type PresenceFunc func(context.Context, Session) (bool, error)
 
+// Present проверяет, подключён ли токен сессии.
 func (f PresenceFunc) Present(ctx context.Context, s Session) (bool, error) {
 	return f(ctx, s)
 }

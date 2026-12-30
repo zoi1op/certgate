@@ -287,7 +287,7 @@ func TestLoginViaProxyHeaders(t *testing.T) {
 		t.Fatalf("placeholder = %d", w.Code)
 	}
 
-	// URL-encoded PEM (nginx).
+	// PEM из заголовка nginx после URL-кодирования.
 	aPEM := newTestAuth(t, p, func(c *Config) {
 		trustTestProxy(c)
 		c.ClientCertFormat = CertFormatURLPEM

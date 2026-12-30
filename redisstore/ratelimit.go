@@ -19,6 +19,7 @@ if n == 1 then redis.call("PEXPIRE",KEYS[1],ARGV[1]) end
 return n
 `
 
+// Allow учитывает попытку входа с IP и проверяет общий лимит.
 func (s *Store) Allow(ctx context.Context, ip string, limit int, window time.Duration) (bool, error) {
 	if limit < 0 {
 		return true, nil

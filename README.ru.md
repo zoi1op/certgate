@@ -13,6 +13,83 @@
 
 Certgate проверяет цепочку до твоего CA, сверяет доступ по SHA-256 отпечатку и выдаёт подписанную HMAC куку. По умолчанию база не нужна.
 
+## Установка
+
+```sh
+go get github.com/zoi1op/certgate
+```
+
+Нужен Go 1.25+, CI гоняет 1.25, 1.26 и 1.27.
+
+## Быстрый старт
+
+### Запуск примера на Gin
+
+Из корня репозитория запусти [тесты HTTPS-сервера](example/main_test.go). Они создают временные сертификаты. [Тест OpenVPN](example/vpn_test.go) имитирует события подключения и отключения с локальным файлом статуса. Токен, VPN-сервер и Redis для этого не нужны.
+
+```sh
+go test -v ./example
+```
+
+Чтобы запустить [сервер](example/main.go) со своими сертификатами, положи в рабочий каталог серверный сертификат `cert.pem` и его ключ `key.pem`. Сертификат должен подходить для адреса, который ты откроешь в браузере. Закрытый ключ клиента остаётся на токене или клиентском устройстве.
+
+```sh
+export CERTGATE_CA=ca.pem
+export CERTGATE_FP="$(openssl x509 -in client.pem -noout -fingerprint -sha256 | cut -d= -f2)"
+export CERTGATE_SECRET="$(openssl rand -hex 32)"
+go run ./example
+```
+
+В `CERTGATE_CA` укажи путь к PEM-файлу с цепочкой УЦ, выдавшего клиентский сертификат. Для сертификата в DER замени `-in client.pem` на `-inform DER -in client.cer`. Для локального запуска команда создаёт новый секрет. На всех экземплярах приложения используй один постоянный случайный секрет длиной от 32 байт.
+
+Открой `https://127.0.0.1:8443/panel` и выбери клиентский сертификат. Адрес сервера можно изменить через `CERTGATE_ADDR`. Пример хранит в памяти до трёх активных сессий на сертификат. Четвёртая попытка входа вернёт HTTP 409.
+
+- `GET /api/me` возвращает имя и CSRF-токен. При каждом POST отправляй куку сессии и токен в заголовке `X-CSRF-Token`.
+- `POST /auth/logout` завершает текущую сессию. После редиректа на `/` сервер вернёт ссылку для входа.
+- При прямом TLS запрос `POST /api/sessions/revoke-all` завершает все сессии этого сертификата. Если с проверки сертификата прошло две минуты или больше, вызови `POST /auth/confirm` с тем же сертификатом, сохрани обновлённую куку и повтори запрос.
+
+### Подключение к существующему роутеру Gin
+
+Импортируй `github.com/zoi1op/certgate`. В этом примере уже есть роутер Gin `r`, а в настройках TLS задано `ClientAuth: tls.RequestClientCert`. Настройки сервера есть в [полном примере](example/main.go).
+
+```go
+ca, err := certgate.LoadCAFile(os.Getenv("CERTGATE_CA"))
+if err != nil {
+    log.Fatal(err)
+}
+cfg := certgate.Config{
+    CA:            ca,
+    Allowed:       []certgate.PinnedCert{{SHA256: os.Getenv("CERTGATE_FP")}},
+    SessionSecret: []byte(os.Getenv("CERTGATE_SECRET")),
+}
+auth, err := certgate.New(cfg)
+if err != nil {
+    log.Fatal(err)
+}
+
+r.Use(certgate.SecureHeaders())
+auth.RegisterRoutes(r)
+r.GET("/api/me", auth.RequireAPI(), func(c *gin.Context) {
+    s, _ := certgate.SessionFrom(c)
+    c.JSON(http.StatusOK, gin.H{"user": s.CommonName, "csrf": auth.CSRFToken(s)})
+})
+```
+
+## Что умеет
+
+- `GET /auth/login` - берёт клиентский сертификат, проверяет цепочку и отпечаток, ставит куку и редиректит `303` на `next`
+- `POST /auth/logout` - только с CSRF-токеном, чистит куку и отзывает ID сессии
+- `Require()` - для страниц: без сессии редирект на логин с `next`
+- `RequireAPI()` - для API: `401 {"error":"unauthorized"}`
+- `CSRF()` - проверяет заголовок `X-CSRF-Token` или поле `csrf`
+- Лимит попыток входа с одного IP (30/мин по умолчанию)
+- Аудит через `OnEvent`
+- `next` защищён от open redirect
+
+Кука: `HttpOnly`, `Secure`, `SameSite=Lax` (настраивается), HMAC-SHA256, по умолчанию живёт 12 часов и никогда дольше самого сертификата. Убрал отпечаток из `Allowed` - его сессии сразу мертвы, логаут отзывает ID сессии.
+
+## Дополнительные возможности
+
 ### Доступ, сотрудники и управление сессиями
 
 Подключай нужные механизмы до вызова `certgate.New`. В примере `directory` — справочник сотрудников из твоего приложения.
@@ -123,7 +200,7 @@ return documents.FindForUser(ctx, user.ID, documentID)
 
 ### Вход через VPN
 
-Если задать `Config.VPN`, Certgate потребует активное VPN-подключение с клиентским сертификатом. Браузеру запрашивать сертификат не придётся. [Инструкция для OpenVPN](providers/openvpn/README.ru.md) рассчитана на один сервер с маршрутизируемым пулом IPv4. В [примере](example/main.go) дополнительно задай `CERTGATE_VPN_DIR`, `CERTGATE_VPN_POOL` и `CERTGATE_VPN_CERT`. Нужен доступ к настройкам VPN-сервера. Общий NAT и компьютеры с несколькими пользователями для такого входа не подходят.
+Если задать `Config.VPN`, Certgate потребует активное VPN-подключение с клиентским сертификатом. Браузеру запрашивать сертификат не придётся. [Инструкция для OpenVPN](providers/openvpn/README.ru.md) рассчитана на один сервер с маршрутизируемым пулом IPv4. В [примере](example/main.go) дополнительно задай `CERTGATE_VPN_DIR`, `CERTGATE_VPN_POOL` и `CERTGATE_VPN_CERT`. В `CERTGATE_ADDR` укажи адрес, доступный из VPN. В этом режиме пример отключает маршруты подтверждения и массового отзыва сессий. Нужен доступ к настройкам VPN-сервера. Общий NAT и компьютеры с несколькими пользователями для такого входа не подходят.
 
 ### Проверка наличия токена
 
@@ -158,66 +235,6 @@ cfg.Revocations = store
 
 Для входа через OpenVPN можно отдельно подключить `store.OpenVPN(leaves...)`. Без Redis по-прежнему работают отзыв в памяти и файловый провайдер.
 
-## Установка
-
-```sh
-go get github.com/zoi1op/certgate
-```
-
-Нужен Go 1.25+, CI гоняет 1.25, 1.26 и 1.27.
-
-## Что умеет
-
-- `GET /auth/login` - берёт клиентский сертификат, проверяет цепочку и отпечаток, ставит куку и редиректит `303` на `next`
-- `POST /auth/logout` - только с CSRF-токеном, чистит куку и отзывает ID сессии
-- `Require()` - для страниц: без сессии редирект на логин с `next`
-- `RequireAPI()` - для API: `401 {"error":"unauthorized"}`
-- `CSRF()` - проверяет заголовок `X-CSRF-Token` или поле `csrf`
-- Лимит попыток входа с одного IP (30/мин по умолчанию)
-- Аудит через `OnEvent`
-- `next` защищён от open redirect
-
-Кука: `HttpOnly`, `Secure`, `SameSite=Lax` (настраивается), HMAC-SHA256, живёт максимум 12ч и никогда дольше самого сертификата. Убрал отпечаток из `Allowed` - его сессии сразу мертвы, логаут отзывает ID сессии.
-
-## Использование
-
-Рабочий пример с прямым TLS - в [example/main.go](example/main.go). Задай `CERTGATE_CA`, `CERTGATE_FP` и `CERTGATE_SECRET` (случайный секрет длиной от 32 байт). Положи серверный сертификат и ключ в `cert.pem` и `key.pem`.
-
-```go
-ca, _ := certgate.LoadCAFile("jacarta-ca.pem")
-
-auth, err := certgate.New(certgate.Config{
-	CA: ca,
-	Allowed: []certgate.PinnedCert{
-		{SHA256: "f0b6...7fcb", Label: "мой токен"},
-	},
-	SessionSecret: []byte(os.Getenv("SESSION_SECRET")), // >= 32 байт
-})
-if err != nil {
-	log.Fatal(err)
-}
-
-r := gin.Default()
-r.Use(certgate.SecureHeaders())
-auth.RegisterRoutes(r)
-
-r.GET("/panel", auth.Require(), func(c *gin.Context) {
-	s, _ := certgate.SessionFrom(c)
-	c.String(200, "привет %s", s.CommonName)
-})
-
-r.GET("/api/me", auth.RequireAPI(), func(c *gin.Context) {
-	s, _ := certgate.SessionFrom(c)
-	c.JSON(200, gin.H{"user": s.CommonName, "csrf": auth.CSRFToken(s)})
-})
-```
-
-Отпечаток сертификата:
-
-```sh
-openssl x509 -in client.cer -inform DER -noout -fingerprint -sha256
-```
-
 ## За реверс-прокси (для JaCarta так и надо)
 
 Браузер предлагает сертификат только на хосте, который его явно просит. Если сайт за Cloudflare или CDN, токен до прокси не доходит - поэтому логин вешают на отдельный DNS-only хост на другом порту, mTLS-terminate там, а сертификат прокидывают в приложение.
@@ -225,7 +242,7 @@ openssl x509 -in client.cer -inform DER -noout -fingerprint -sha256
 Подойдёт любой прокси, который умеет передать клиентский сертификат: base64 DER в `X-Client-Cert-Der-B64` (у Caddy это `{http.request.tls.client.certificate_der_base64}`) или URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, у nginx `$ssl_client_escaped_cert`).
 
 ```go
-auth, _ := certgate.New(certgate.Config{
+auth, err := certgate.New(certgate.Config{
 	CA:               ca,
 	Allowed:          allowed,
 	SessionSecret:    secret,
@@ -238,6 +255,10 @@ auth, _ := certgate.New(certgate.Config{
 	TrustedProxies:   []string{"10.0.0.5"},
 	ClientIP:         certgate.ClientIPFromHeaders("X-Forwarded-For"),
 })
+if err != nil {
+    return err
+}
+auth.RegisterRoutes(router)
 ```
 
 **При обновлении** укажи в `TrustedProxies` адреса прокси, которые подключаются к приложению. Пустой список отключает приём сертификатов из заголовков. После проверки mTLS прокси должен сам выставлять сертификат и маркер `X-Certgate-Auth: mtls`, а на остальных маршрутах удалять оба заголовка. Используй `ClientIPFromHeaders` только если весь трафик идёт через прокси, который перезаписывает этот заголовок.
@@ -256,7 +277,7 @@ auth, _ := certgate.New(certgate.Config{
 RSA и ECDSA сертификаты (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) проверяются полностью по CA-бандлу через `crypto/x509`. ГОСТ 34.10-2001/2012-256/512 (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) тоже проверяются по тому же CA-бандлу: цепочка, подпись, сроки и EKU `clientAuth` (лист на 256-битном ключе, подписанный 512-битным CA, тоже работает). Это [go-gostcrypto](https://github.com/tarantool/go-gostcrypto) (`x509gost`), чистый Go, без cgo и КриптоПро. Смешанные цепочки тоже работают (например RSA-корень -> ГОСТ-промежуточный -> ГОСТ-лист): каждое звено проверяется своим алгоритмом, выпускающий берётся из CA-бандла или TLS-цепочки. Если ГОСТ-корня в бандле нет и выпускающего вообще не нашли, библиотека откатывается на пин SHA-256, сроки листа и проверку EKU `clientAuth`. `Config.VerifyChain` по-прежнему заменяет встроенную проверку (срок листа проверяется до вызова):
 
 ```go
-auth, _ := certgate.New(certgate.Config{
+auth, err := certgate.New(certgate.Config{
 	CA:            ca,
 	Allowed:       allowed,
 	SessionSecret: secret,
@@ -265,6 +286,10 @@ auth, _ := certgate.New(certgate.Config{
 		return verifyGOST(leaf, cas)
 	},
 })
+if err != nil {
+    return err
+}
+auth.RegisterRoutes(router)
 ```
 
 `LoadCAFiles` склеивает несколько CA-файлов (например CA от OpenVPN + корпоративный CA).
@@ -283,7 +308,7 @@ auth, _ := certgate.New(certgate.Config{
 
 ## Безопасность
 
-- Кука сессии подписана HMAC-SHA256, `HttpOnly`, `Secure`, `SameSite=Lax`; живёт ≤ 12ч и никогда дольше сертификата. Поддерживает префиксы `__Host-`/`__Secure-` и настройку `SameSite`.
+- Кука сессии подписана HMAC-SHA256, `HttpOnly`, `Secure`, `SameSite=Lax`; по умолчанию живёт 12 часов и никогда дольше сертификата. Поддерживает префиксы `__Host-`/`__Secure-` и настройку `SameSite`.
 - Убрал отпечаток из `Allowed` - его сессии сразу мертвы; сменил `SessionSecret` - мертвы все.
 - Логаут отзывает ID сессии (`MemoryRevocations` по умолчанию, для нескольких инстансов передай общий `RevocationStore`) - украденная копия куки умирает сразу после выхода.
 - Отпечатки в `Allowed` проверяются строго (64 hex-символа, допустимы `:`/`-`/пробелы), мусор отсекается на старте.
@@ -311,6 +336,7 @@ auth, _ := certgate.New(certgate.Config{
 | `Metrics` / `Tracer` | отключено | адаптеры метрик и трассировки |
 | `SessionSecret` | - | ключ HMAC, ≥ 32 байт (обязательно) |
 | `SessionTTL` | 12ч | время жизни сессии |
+| `VPN` | отключено | провайдер и сети клиентов VPN |
 | `Presence` | отключено | проверка наличия токена |
 | `PresenceTimeout` | 2с | срок действия контекста одной проверки |
 | `CookieName` | `certgate_session` | |
@@ -337,6 +363,7 @@ auth, _ := certgate.New(certgate.Config{
 ## Тесты
 
 ```sh
+go test -run ^Example ./...  # примеры из GoDoc
 go test ./...            # обычные тесты, внешние тулзы не нужны
 go test -race ./...
 ```

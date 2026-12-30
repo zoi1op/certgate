@@ -7,7 +7,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// RequireFreshAuth ставь после Require или RequireAPI.
+// RequireFreshAuth проверяет, что с подтверждения сертификата прошло меньше maxAge.
+// Ставь после Require или RequireAPI. maxAge должен быть положительным.
 func (a *Authenticator) RequireFreshAuth(maxAge time.Duration) gin.HandlerFunc {
 	if maxAge <= 0 {
 		panic("certgate: RequireFreshAuth needs a positive duration")
