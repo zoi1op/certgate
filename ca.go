@@ -17,25 +17,37 @@ import (
 	"time"
 )
 
-// CA — разобранный бандл CA: самоподписанные корни + промежуточные.
+// CA - разобранный бандл CA: самоподписанные корни + промежуточные.
 type CA struct {
 	roots         *x509.CertPool
 	intermediates *x509.CertPool
+	certs         []*x509.Certificate
 }
 
 // LoadCAFile читает PEM с корнем и промежуточными CA, которые выдают клиентские сертификаты.
 func LoadCAFile(path string) (*CA, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("certgate: read CA file: %w", err)
-	}
-	return ParseCA(data)
+	return LoadCAFiles(path)
 }
 
-// ParseCA разбирает PEM-бандл. Самоподписанные CA идут в корни, остальные — в промежуточные.
+// LoadCAFiles склеивает несколько PEM-бандлов (например CA от OpenVPN и от УЦ токенов).
+func LoadCAFiles(paths ...string) (*CA, error) {
+	var all []byte
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("certgate: read CA file: %w", err)
+		}
+		all = append(all, data...)
+		all = append(all, '\n')
+	}
+	return ParseCA(all)
+}
+
+// ParseCA разбирает PEM-бандл. Самоподписанные CA идут в корни, остальные - в промежуточные.
 func ParseCA(pemBytes []byte) (*CA, error) {
 	roots := x509.NewCertPool()
 	intermediates := x509.NewCertPool()
+	var certs []*x509.Certificate
 	rootCount := 0
 	rest := pemBytes
 	for {
@@ -54,7 +66,9 @@ func ParseCA(pemBytes []byte) (*CA, error) {
 		if !cert.IsCA {
 			return nil, errors.New("certgate: CA bundle contains a non-CA certificate")
 		}
-		if cert.CheckSignatureFrom(cert) == nil {
+		certs = append(certs, cert)
+		// ГОСТ-корни Go проверить не может, считаем их корнями по ошибке алгоритма.
+		if err := cert.CheckSignatureFrom(cert); err == nil || errors.Is(err, x509.ErrUnsupportedAlgorithm) {
 			roots.AddCert(cert)
 			rootCount++
 		} else {
@@ -64,7 +78,21 @@ func ParseCA(pemBytes []byte) (*CA, error) {
 	if rootCount == 0 {
 		return nil, errors.New("certgate: CA bundle has no self-signed root certificate")
 	}
-	return &CA{roots: roots, intermediates: intermediates}, nil
+	return &CA{roots: roots, intermediates: intermediates, certs: certs}, nil
+}
+
+// hasUnsupportedCA сообщает, что цепочку листа не проверить средствами Go:
+// сам лист или его выпускающий CA на ГОСТ-ключе.
+func (a *Authenticator) hasUnsupportedCA(leaf *x509.Certificate) bool {
+	if leaf.PublicKeyAlgorithm == x509.UnknownPublicKeyAlgorithm {
+		return true
+	}
+	for _, c := range a.cfg.CA.certs {
+		if c.PublicKeyAlgorithm == x509.UnknownPublicKeyAlgorithm && bytes.Equal(c.RawSubject, leaf.RawIssuer) {
+			return true
+		}
+	}
+	return false
 }
 
 func fingerprint(cert *x509.Certificate) string {
@@ -141,7 +169,7 @@ func (a *Authenticator) clientCertificate(r *http.Request) *x509.Certificate {
 	return nil
 }
 
-// maxCertHeaderLen — сертификат в заголовке не должен быть больше 16 КБ.
+// maxCertHeaderLen - сертификат в заголовке не должен быть больше 16 КБ.
 const maxCertHeaderLen = 16 << 10
 
 func (a *Authenticator) verifyChain(r *http.Request, leaf *x509.Certificate) error {
@@ -165,7 +193,10 @@ func (a *Authenticator) verifyChain(r *http.Request, leaf *x509.Certificate) err
 	})
 	// ГОСТ-сертификаты (JaCarta-2 ГОСТ, PKI/ГОСТ, SE, 3 ГОСТ) Go проверить не умеет:
 	// ошибка неизвестного алгоритма. Тогда хватает пина отпечатка и срока действия.
-	if err != nil && errors.Is(err, x509.ErrUnsupportedAlgorithm) {
+	// Verify заворачивает её в UnknownAuthorityError, поэтому смотрим и по тексту.
+	if err != nil && (errors.Is(err, x509.ErrUnsupportedAlgorithm) ||
+		strings.Contains(err.Error(), x509.ErrUnsupportedAlgorithm.Error()) ||
+		a.hasUnsupportedCA(leaf)) {
 		return nil
 	}
 	return err

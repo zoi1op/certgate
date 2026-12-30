@@ -7,14 +7,14 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// PinnedCert — сертификат, которому разрешён вход.
-// SHA256 — hex-отпечаток DER листа, пробелы/двоеточия/регистр не важны.
+// PinnedCert - сертификат, которому разрешён вход.
+// SHA256 - hex-отпечаток DER листа, пробелы/двоеточия/регистр не важны.
 type PinnedCert struct {
 	SHA256 string `json:"sha256"`
 	Label  string `json:"label,omitempty"`
 }
 
-// CertificateInfo — что показать юзеру и записать в лог.
+// CertificateInfo - что показать юзеру и записать в лог.
 type CertificateInfo struct {
 	CommonName       string    `json:"common_name"`
 	IssuerCommonName string    `json:"issuer_common_name"`
@@ -25,7 +25,7 @@ type CertificateInfo struct {
 	Label            string    `json:"label,omitempty"`
 }
 
-// FailureKind — код причины отказа.
+// FailureKind - код причины отказа.
 type FailureKind string
 
 const (
@@ -38,8 +38,8 @@ const (
 	FailureInternal              FailureKind = "internal_error"
 )
 
-// Failure — отклонённый логин/логаут/CSRF. Status можно отдать клиенту, Reason — текст для юзера.
-// Err — для логов, клиенту целиком не слать.
+// Failure - отклонённый логин/логаут/CSRF. Status можно отдать клиенту, Reason - текст для юзера.
+// Err - для логов, клиенту целиком не слать.
 type Failure struct {
 	Kind        FailureKind
 	Status      int
@@ -50,7 +50,7 @@ type Failure struct {
 	ClientIP    string
 }
 
-// Action — тип события для аудита.
+// Action - тип события для аудита.
 type Action string
 
 const (
@@ -72,7 +72,7 @@ type Event struct {
 	Reason      string           `json:"reason,omitempty"`
 }
 
-// Session — то, что лежит в подписанной куке. Время в unix-секундах.
+// Session - то, что лежит в подписанной куке. Время в unix-секундах.
 type Session struct {
 	ID            string `json:"sid"`
 	Fingerprint   string `json:"fp"`
@@ -85,47 +85,47 @@ type Session struct {
 	ExpiresAt     int64  `json:"exp"`
 }
 
-// Config — настройки Authenticator. Нулевые поля берут дефолт.
+// Config - настройки Authenticator. Нулевые поля берут дефолт.
 type Config struct {
-	// CA — доверенные CA для проверки цепочки. Обязательно, см. LoadCAFile/ParseCA.
+	// CA - доверенные CA для проверки цепочки. Обязательно, см. LoadCAFile/ParseCA.
 	CA *CA
 
-	// Allowed — белый список листов по SHA-256. Хотя бы один.
+	// Allowed - белый список листов по SHA-256. Хотя бы один.
 	Allowed []PinnedCert
 
 	// SessionSecret подписывает куку и CSRF. Минимум 32 байта, лучше рандом.
 	SessionSecret []byte
 
-	// SessionTTL — сколько живёт сессия. По умолчанию 12 часов.
+	// SessionTTL - сколько живёт сессия. По умолчанию 12 часов.
 	SessionTTL time.Duration
 
-	// CookieName — имя куки. По умолчанию "certgate_session".
+	// CookieName - имя куки. По умолчанию "certgate_session".
 	CookieName string
 
-	// CookieDomain — например "example.com", чтобы кука с auth.example.com
-	// уходила и на example.com. Пусто — только текущий хост.
+	// CookieDomain - например "example.com", чтобы кука с auth.example.com
+	// уходила и на example.com. Пусто - только текущий хост.
 	CookieDomain string
 
-	// CookiePath — путь куки. По умолчанию "/".
+	// CookiePath - путь куки. По умолчанию "/".
 	CookiePath string
 
 	// AllowInsecureHTTP убирает Secure у куки. Только для локалки по http.
 	AllowInsecureHTTP bool
 
-	// LoginPath — роут входа. По умолчанию "/auth/login".
+	// LoginPath - роут входа. По умолчанию "/auth/login".
 	LoginPath string
 
-	// LogoutPath — POST-роут выхода. По умолчанию "/auth/logout".
+	// LogoutPath - POST-роут выхода. По умолчанию "/auth/logout".
 	LogoutPath string
 
-	// LoginBaseURL — если логин на другом хосте, например "https://auth.example.com:8443".
-	// Тогда LoginURL и Require редиректят туда. Пусто — свой хост.
+	// LoginBaseURL - если логин на другом хосте, например "https://auth.example.com:8443".
+	// Тогда LoginURL и Require редиректят туда. Пусто - свой хост.
 	LoginBaseURL string
 
-	// NextParam — параметр с куда вернуть после входа. По умолчанию "next".
+	// NextParam - параметр с куда вернуть после входа. По умолчанию "next".
 	NextParam string
 
-	// DefaultNext — куда идти без next. Локальный путь от "/". По умолчанию "/".
+	// DefaultNext - куда идти без next. Локальный путь от "/". По умолчанию "/".
 	DefaultNext string
 
 	// MarkerHeader/MarkerValue помечают запрос, пришедший с mTLS-порта прокси.
@@ -134,32 +134,32 @@ type Config struct {
 	MarkerHeader string
 	MarkerValue  string
 
-	// ClientCertHeader — заголовок с сертификатом. По умолчанию "X-Client-Cert-Der-B64".
+	// ClientCertHeader - заголовок с сертификатом. По умолчанию "X-Client-Cert-Der-B64".
 	ClientCertHeader string
 
-	// ClientCertFormat — "base64-der" (плейсхолдер Caddy
+	// ClientCertFormat - "base64-der" (плейсхолдер Caddy
 	// {http.request.tls.client.certificate_der_base64}) или "url-pem" (nginx
 	// $ssl_client_escaped_cert). По умолчанию base64-der.
 	ClientCertFormat string
 
-	// RateLimit — попыток входа с одного IP за RateLimitWindow.
-	// 0 — дефолт (30), минус — выключить.
+	// RateLimit - попыток входа с одного IP за RateLimitWindow.
+	// 0 - дефолт (30), минус - выключить.
 	RateLimit int
 
-	// RateLimitWindow — окно лимита. По умолчанию минута.
+	// RateLimitWindow - окно лимита. По умолчанию минута.
 	RateLimitWindow time.Duration
 
-	// ClientIP — IP клиента для лимита и логов. По умолчанию берётся из RemoteAddr.
-	// За прокси, который перезаписывает заголовки, — ClientIPFromHeaders.
+	// ClientIP - IP клиента для лимита и логов. По умолчанию берётся из RemoteAddr.
+	// За прокси, который перезаписывает заголовки, - ClientIPFromHeaders.
 	ClientIP func(*http.Request) string
 
-	// FailureHandler рисует ответ на отказ. Дефолт — JSON {"error":..., "message":...}.
+	// FailureHandler рисует ответ на отказ. Дефолт - JSON {"error":..., "message":...}.
 	FailureHandler func(c *gin.Context, f Failure)
 
 	// SuccessHandler заменяет редирект 303 после входа. Кука уже выставлена.
 	SuccessHandler func(c *gin.Context, s Session)
 
-	// OnEvent — аудит входов/выходов.
+	// OnEvent - аудит входов/выходов.
 	OnEvent func(Event)
 }
 

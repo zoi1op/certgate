@@ -1,6 +1,6 @@
 # certgate
 
-Client-certificate (mTLS) login for Gin — built for JaCarta tokens.
+Client-certificate (mTLS) login for Gin - built for JaCarta tokens.
 
 [English](README.md) | [Русский](README.ru.md)
 
@@ -21,11 +21,11 @@ Go 1.23+, CI runs on 1.25, 1.26 and 1.27.
 
 ## What you get
 
-- `GET /auth/login` — reads the client cert, verifies chain + fingerprint, sets the cookie and redirects `303` to `next`
-- `POST /auth/logout` — needs the CSRF token, clears the cookie
-- `Require()` — redirects browsers to the login URL with `next`
-- `RequireAPI()` — `401 {"error":"unauthorized"}` for APIs
-- `CSRF()` — checks `X-CSRF-Token` header or `csrf` form field
+- `GET /auth/login` - reads the client cert, verifies chain + fingerprint, sets the cookie and redirects `303` to `next`
+- `POST /auth/logout` - needs the CSRF token, clears the cookie
+- `Require()` - redirects browsers to the login URL with `next`
+- `RequireAPI()` - `401 {"error":"unauthorized"}` for APIs
+- `CSRF()` - checks `X-CSRF-Token` header or `csrf` form field
 - Per-IP rate limit on login (30/min by default)
 - Audit events via `OnEvent`
 - Open-redirect-safe `next`
@@ -72,9 +72,9 @@ openssl x509 -in client.cer -inform DER -noout -fingerprint -sha256
 
 ## Behind a reverse proxy (recommended for JaCarta)
 
-Browsers offer a client cert only on a host that explicitly asks for one. If your site sits behind Cloudflare or a CDN, the proxy never sees the token — so put login on a separate DNS-only host on another port, terminate mTLS there, and forward the cert to your app.
+Browsers offer a client cert only on a host that explicitly asks for one. If your site sits behind Cloudflare or a CDN, the proxy never sees the token - so put login on a separate DNS-only host on another port, terminate mTLS there, and forward the cert to your app.
 
-Any proxy that can pass the client cert works: send it as base64 DER (`X-Client-Cert-Der-B64`, e.g. Caddy's `{http.request.tls.client.certificate_der_base64}`) or URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, nginx `$ssl_client_escaped_cert`). Also add the marker header `X-Certgate-Auth: mtls` — the cert header is trusted only with it, so strip both headers on public routes that proxy to the same backend.
+Any proxy that can pass the client cert works: send it as base64 DER (`X-Client-Cert-Der-B64`, e.g. Caddy's `{http.request.tls.client.certificate_der_base64}`) or URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, nginx `$ssl_client_escaped_cert`). Also add the marker header `X-Certgate-Auth: mtls` - the cert header is trusted only with it, so strip both headers on public routes that proxy to the same backend.
 
 ```go
 auth, _ := certgate.New(certgate.Config{
@@ -91,7 +91,7 @@ auth, _ := certgate.New(certgate.Config{
 })
 ```
 
-The cert header is trusted only with the marker header — see above. Example for nginx: `ClientCertFormat: certgate.CertFormatURLPEM`.
+The cert header is trusted only with the marker header - see above. Example for nginx: `ClientCertFormat: certgate.CertFormatURLPEM`.
 
 ## Supported tokens
 
@@ -102,17 +102,21 @@ The library only cares about the X.509 certificate the browser sends, so the tok
 - **JaCarta-3 PKI, JaCarta-3 PKI/ГОСТ, JaCarta-3 ГОСТ, JaCarta-3 SE, JaCarta-3 NFC variants**
 - **JaCarta SecurBIO / JaCarta PKI/SecurBIO** (biometric USB token with a built-in scanner), **Aladdin LiveOffice**, **JaCarta Virtual Token**
 
-Biometrics (PKI/BIO, PKI/BIO/ГОСТ, SecurBIO) work transparently: fingerprint or PIN unlocks the token inside the device, and only then does the certificate appear in the browser. No app-side changes needed — the library just receives the cert and verifies it.
+Biometrics (PKI/BIO, PKI/BIO/ГОСТ, SecurBIO) work transparently: fingerprint or PIN unlocks the token inside the device, and only then does the certificate appear in the browser. No app-side changes needed - the library just receives the cert and verifies it.
 
-RSA and ECDSA certificates (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) are verified fully against the CA bundle. GOST 34.10-2012/2018 certificates (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) can't be checked by Go's `crypto/x509`, so for those the library checks the validity dates and relies on the pinned SHA-256 fingerprint.
+RSA and ECDSA certificates (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) are verified fully against the CA bundle. GOST 34.10-2012/2018 certificates (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) can't be checked by Go's `crypto/x509`, so for those the library checks the validity dates and relies on the pinned SHA-256 fingerprint. Bundles with GOST roots are parsed too, and `LoadCAFiles` merges several CA files (e.g. OpenVPN CA + corporate CA).
 
 Works in Chrome/Edge on Windows with JaCarta CSP or CryptoPro CSP, and on Linux/macOS through p11-kit/OpenSC (tokens are CCID, no driver needed). The cert needs `clientAuth` EKU.
 
+**Yandex Browser:** on Windows it uses the same Windows certificate store (Schannel) as Chrome/Edge, so RSA/ECDSA certificates from JaCarta PKI, PKI/BIO, SecurBIO, PKI/ГОСТ and JaCarta-2/3 work with no extra code - just install JaCarta CSP or CryptoPro CSP. If Yandex Browser signs the handshake with a GOST cipher suite (CryptoPro GOST TLS), Go's `crypto/tls` can't terminate that connection: terminate mTLS on nginx with GOST support (or the CryptoPro stunnel/proxy) and pass the cert header to certgate with `CertFormatURLPEM`. The library then checks the GOST leaf by fingerprint and dates. On Linux/macOS Yandex Browser uses p11-kit/OpenSC the same way as Chromium.
+
+Only the X.509 PKI applet matters here: a JaCarta token shows one or more certificates, the browser lets the user pick one, certgate verifies the chosen leaf. OTP/WebPass and U2F models only work if the token also has a PKI certificate.
+
 ## OpenVPN and corporate VPN
 
-If your company already hands out JaCarta tokens for OpenVPN, the same certificate works for web login — no extra token setup. Either add the OpenVPN CA (e.g. `ca.crt`) to the CA bundle and pin the user's leaf fingerprint, or reuse the same corporate CA. Multiple roots/intermediates in one PEM bundle are fine. For OpenVPN certificates without an EKU, Go treats them as valid for `clientAuth`; if an EKU is present it must include `clientAuth`.
+If your company already hands out JaCarta tokens for OpenVPN, the same certificate works for web login - no extra token setup. Either add the OpenVPN CA (e.g. `ca.crt`) to the CA bundle and pin the user's leaf fingerprint, or reuse the same corporate CA. Multiple roots/intermediates in one PEM bundle are fine. For OpenVPN certificates without an EKU, Go treats them as valid for `clientAuth`; if an EKU is present it must include `clientAuth`.
 
-One thing to keep in mind: OpenVPN with GOST keys (CryptoPro/OpenSSL GOST engine) produces GOST certificates — see the note above. RSA/ECDSA OpenVPN certificates verify as usual. The certificate CN is available in `Session.CommonName` for mapping to a username.
+One thing to keep in mind: OpenVPN with GOST keys (CryptoPro/OpenSSL GOST engine) produces GOST certificates - see the note above. RSA/ECDSA OpenVPN certificates verify as usual. The certificate CN is available in `Session.CommonName` for mapping to a username.
 
 ## Security
 
@@ -132,9 +136,9 @@ Found a bug? See [SECURITY.md](SECURITY.md).
 
 | Field | Default | |
 |---|---|---|
-| `CA` | — | trusted CA bundle (required) |
-| `Allowed` | — | pinned leaf SHA-256 list (required) |
-| `SessionSecret` | — | HMAC key, ≥ 32 bytes (required) |
+| `CA` | - | trusted CA bundle (required) |
+| `Allowed` | - | pinned leaf SHA-256 list (required) |
+| `SessionSecret` | - | HMAC key, ≥ 32 bytes (required) |
 | `SessionTTL` | 12h | session lifetime |
 | `CookieName` | `certgate_session` | |
 | `CookieDomain` | host-only | e.g. `example.com` |
@@ -151,7 +155,7 @@ Found a bug? See [SECURITY.md](SECURITY.md).
 | `ClientIP` | `RemoteAddr` | |
 | `FailureHandler` | JSON | |
 | `SuccessHandler` | `303` to `next` | |
-| `OnEvent` | — | audit hook |
+| `OnEvent` | - | audit hook |
 
 ## License
 

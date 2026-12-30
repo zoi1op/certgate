@@ -60,7 +60,7 @@ func (a *Authenticator) encodeSession(s Session) (string, error) {
 	return payload + "." + a.sign([]byte(payload)), nil
 }
 
-// maxSessionToken — разумный предел длины куки.
+// maxSessionToken - разумный предел длины куки.
 const maxSessionToken = 8192
 
 func (a *Authenticator) decodeSession(token string) (Session, bool) {
@@ -91,14 +91,14 @@ func (a *Authenticator) decodeSession(token string) (Session, bool) {
 	if s.CertNotAfter > 0 && now >= s.CertNotAfter {
 		return Session{}, false
 	}
-	// Сертификат убрали из Allowed — сессия сразу мертва.
+	// Сертификат убрали из Allowed - сессия сразу мертва.
 	if _, ok := a.allowedFor(s.Fingerprint); !ok {
 		return Session{}, false
 	}
 	return s, true
 }
 
-// SessionFromRequest читает сессию из куки запроса. Нет/битая/протухшая — false.
+// SessionFromRequest читает сессию из куки запроса. Нет/битая/протухшая - false.
 func (a *Authenticator) SessionFromRequest(r *http.Request) (Session, bool) {
 	return a.sessionFromRequest(r)
 }
@@ -150,7 +150,7 @@ func mustEncode(token string, err error) string {
 	return token
 }
 
-// CSRFToken — токен, привязанный к сессии: HMAC(secret, "certgate-csrf|"+sid), 32 hex.
+// CSRFToken - токен, привязанный к сессии: HMAC(secret, "certgate-csrf|"+sid), 32 hex.
 func (a *Authenticator) CSRFToken(s Session) string {
 	mac := hmac.New(sha256.New, a.key)
 	mac.Write([]byte(csrfDomain + s.ID))
@@ -194,7 +194,7 @@ func safeNext(raw, fallback, loginPath, logoutPath string) string {
 	return v
 }
 
-// LoginURL — ссылка на вход с next в query. Относительная, если LoginBaseURL пуст.
+// LoginURL - ссылка на вход с next в query. Относительная, если LoginBaseURL пуст.
 func (a *Authenticator) LoginURL(next string) string {
 	next = a.SafeNext(next)
 	q := url.Values{a.cfg.NextParam: {next}}.Encode()

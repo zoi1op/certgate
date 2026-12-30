@@ -1,6 +1,7 @@
 package certgate
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -12,10 +13,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +30,7 @@ import (
 
 type testPKI struct {
 	caPEM   []byte
+	caDER   []byte
 	ca      *CA
 	leafPEM []byte
 	leafKey []byte
@@ -52,6 +57,7 @@ func newTestPKI(t *testing.T, cn string) testPKI {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	root, _ := x509.ParseCertificate(rootDER)
 
 	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -78,6 +84,7 @@ func newTestPKI(t *testing.T, cn string) testPKI {
 	sum := sha256.Sum256(leafDER)
 	return testPKI{
 		caPEM:   caPEM,
+		caDER:   rootDER,
 		ca:      ca,
 		leafPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
 		leafKey: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
@@ -245,7 +252,7 @@ func TestLoginViaProxyHeaders(t *testing.T) {
 	r := newRouter(a)
 	derB64 := base64.StdEncoding.EncodeToString(p.leaf.Raw)
 
-	// Маркер + base64 DER — пускает.
+	// Маркер + base64 DER - пускает.
 	req := httptest.NewRequest(http.MethodGet, "/auth/login?next=/panel", nil)
 	req.Header.Set("X-Certgate-Auth", "mtls")
 	req.Header.Set("X-Client-Cert-Der-B64", derB64)
@@ -292,7 +299,7 @@ func TestRequireAndAPIAndCSRF(t *testing.T) {
 	a := newTestAuth(t, p, func(c *Config) { c.LoginBaseURL = "https://auth.example.com:8443" })
 	r := newRouter(a)
 
-	// Без сессии — редирект на внешний логин с next.
+	// Без сессии - редирект на внешний логин с next.
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/panel?tab=1", nil))
 	if w.Code != http.StatusSeeOther {
@@ -303,7 +310,7 @@ func TestRequireAndAPIAndCSRF(t *testing.T) {
 		t.Fatalf("location = %q, want %q", loc, wantLoc)
 	}
 
-	// Без сессии — API 401.
+	// Без сессии - API 401.
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/me", nil))
 	if w.Code != http.StatusUnauthorized {
@@ -328,7 +335,7 @@ func TestRequireAndAPIAndCSRF(t *testing.T) {
 		t.Fatalf("api me = %d %s", w.Code, w.Body.String())
 	}
 
-	// POST без CSRF — 403.
+	// POST без CSRF - 403.
 	req = httptest.NewRequest(http.MethodPost, "/api/act", nil)
 	req.AddCookie(ck)
 	w = httptest.NewRecorder()
@@ -337,7 +344,7 @@ func TestRequireAndAPIAndCSRF(t *testing.T) {
 		t.Fatalf("csrf missing = %d", w.Code)
 	}
 
-	// С заголовком — ок.
+	// С заголовком - ок.
 	req = httptest.NewRequest(http.MethodPost, "/api/act", nil)
 	req.AddCookie(ck)
 	req.Header.Set("X-CSRF-Token", csrf)
@@ -347,7 +354,7 @@ func TestRequireAndAPIAndCSRF(t *testing.T) {
 		t.Fatalf("csrf header = %d", w.Code)
 	}
 
-	// С формой — ок.
+	// С формой - ок.
 	form := url.Values{"csrf": {csrf}}
 	req = httptest.NewRequest(http.MethodPost, "/api/act", strings.NewReader(form.Encode()))
 	req.AddCookie(ck)
@@ -385,7 +392,7 @@ func TestLogout(t *testing.T) {
 		t.Fatalf("logout bad csrf = %d", w.Code)
 	}
 
-	// Хороший CSRF — кука стирается.
+	// Хороший CSRF - кука стирается.
 	good := url.Values{"csrf": {a.CSRFToken(s)}}
 	req = httptest.NewRequest(http.MethodPost, "/auth/logout", strings.NewReader(good.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -434,7 +441,7 @@ func TestSessionSecurity(t *testing.T) {
 	}
 	a.now = func() time.Time { return now }
 
-	// Сертификат убрали из Allowed — сессия мертва.
+	// Сертификат убрали из Allowed - сессия мертва.
 	a.allowed = []PinnedCert{{SHA256: strings.Repeat("0", 64)}}
 	if _, ok := a.decodeSession(tok); ok {
 		t.Fatal("revoked cert session accepted")
@@ -552,6 +559,65 @@ func TestEventAudit(t *testing.T) {
 	r.ServeHTTP(w, req)
 	if len(got) != 1 || got[0].Action != ActionLoginOK || got[0].Certificate == nil || got[0].Certificate.Label != "test token" {
 		t.Fatalf("events = %+v", got)
+	}
+}
+
+func TestUnknownAlgorithmFallback(t *testing.T) {
+	// Имитируем ГОСТ: подменяем OID ключа корня на незнакомый Go.
+	p := newTestPKI(t, "gost-user")
+	ecOID := []byte{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01}
+	unknownOID := []byte{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x02}
+	patched := bytes.Replace(p.caDER, ecOID, unknownOID, 1)
+	if bytes.Equal(patched, p.caDER) {
+		t.Fatal("SPKI oid not found")
+	}
+	ca, err := ParseCA(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: patched}))
+	if err != nil {
+		t.Fatalf("parse CA with unknown key algorithm: %v", err)
+	}
+	a := newTestAuth(t, p, func(c *Config) { c.CA = ca })
+
+	// Лист в Allowed и в сроке - пускаем, несмотря на неизвестный алгоритм цепочки.
+	req := httptest.NewRequest(http.MethodGet, "/auth/login", nil)
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{p.leaf}}
+	if err := a.verifyChain(req, p.leaf); err != nil {
+		t.Fatalf("verifyChain with unknown CA algorithm: %v", err)
+	}
+	w := httptest.NewRecorder()
+	newRouter(a).ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("unknown alg pinned = %d body=%s", w.Code, w.Body.String())
+	}
+
+	// Без пина - всё равно 403.
+	b := newTestAuth(t, p, func(c *Config) {
+		c.CA = ca
+		c.Allowed = []PinnedCert{{SHA256: strings.Repeat("1", 64)}}
+	})
+	w = httptest.NewRecorder()
+	newRouter(b).ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("unknown alg unpinned = %d", w.Code)
+	}
+}
+
+func TestLoadCAFiles(t *testing.T) {
+	p := newTestPKI(t, "alice")
+	dir := t.TempDir()
+	var paths []string
+	for i := 0; i < 2; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("ca%d.pem", i))
+		if err := os.WriteFile(path, p.caPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	ca, err := LoadCAFiles(paths...)
+	if err != nil || ca == nil {
+		t.Fatalf("LoadCAFiles: %v", err)
+	}
+	if _, err := LoadCAFile(filepath.Join(dir, "missing.pem")); err == nil {
+		t.Fatal("expected error for missing file")
 	}
 }
 

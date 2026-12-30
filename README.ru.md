@@ -1,6 +1,6 @@
 # certgate
 
-Вход по клиентскому сертификату (mTLS) для Gin — сделано под токены JaCarta.
+Вход по клиентскому сертификату (mTLS) для Gin - сделано под токены JaCarta.
 
 [English](README.md) | [Русский](README.ru.md)
 
@@ -21,20 +21,20 @@ go get github.com/zoi1op/certgate
 
 ## Что умеет
 
-- `GET /auth/login` — берёт клиентский сертификат, проверяет цепочку и отпечаток, ставит куку и редиректит `303` на `next`
-- `POST /auth/logout` — только с CSRF-токеном, чистит куку
-- `Require()` — для страниц: без сессии редирект на логин с `next`
-- `RequireAPI()` — для API: `401 {"error":"unauthorized"}`
-- `CSRF()` — проверяет заголовок `X-CSRF-Token` или поле `csrf`
+- `GET /auth/login` - берёт клиентский сертификат, проверяет цепочку и отпечаток, ставит куку и редиректит `303` на `next`
+- `POST /auth/logout` - только с CSRF-токеном, чистит куку
+- `Require()` - для страниц: без сессии редирект на логин с `next`
+- `RequireAPI()` - для API: `401 {"error":"unauthorized"}`
+- `CSRF()` - проверяет заголовок `X-CSRF-Token` или поле `csrf`
 - Лимит попыток входа с одного IP (30/мин по умолчанию)
 - Аудит через `OnEvent`
 - `next` защищён от open redirect
 
-Кука: `HttpOnly`, `Secure`, `SameSite=Lax`, HMAC-SHA256, живёт максимум 12ч и никогда дольше самого сертификата. Убрал отпечаток из `Allowed` — его сессии сразу мертвы.
+Кука: `HttpOnly`, `Secure`, `SameSite=Lax`, HMAC-SHA256, живёт максимум 12ч и никогда дольше самого сертификата. Убрал отпечаток из `Allowed` - его сессии сразу мертвы.
 
 ## Использование
 
-Рабочий пример с прямым TLS — в [example/main.go](example/main.go).
+Рабочий пример с прямым TLS - в [example/main.go](example/main.go).
 
 ```go
 ca, _ := certgate.LoadCAFile("jacarta-ca.pem")
@@ -72,9 +72,9 @@ openssl x509 -in client.cer -inform DER -noout -fingerprint -sha256
 
 ## За реверс-прокси (для JaCarta так и надо)
 
-Браузер предлагает сертификат только на хосте, который его явно просит. Если сайт за Cloudflare или CDN, токен до прокси не доходит — поэтому логин вешают на отдельный DNS-only хост на другом порту, mTLS-terminate там, а сертификат прокидывают в приложение.
+Браузер предлагает сертификат только на хосте, который его явно просит. Если сайт за Cloudflare или CDN, токен до прокси не доходит - поэтому логин вешают на отдельный DNS-only хост на другом порту, mTLS-terminate там, а сертификат прокидывают в приложение.
 
-Подойдёт любой прокси, который умеет передать клиентский сертификат: base64 DER в `X-Client-Cert-Der-B64` (у Caddy это `{http.request.tls.client.certificate_der_base64}`) или URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, у nginx `$ssl_client_escaped_cert`). Плюс маркерный заголовок `X-Certgate-Auth: mtls` — без него заголовку с сертификатом не верим, так что на публичных роутах в тот же бэкенд сноси оба заголовка.
+Подойдёт любой прокси, который умеет передать клиентский сертификат: base64 DER в `X-Client-Cert-Der-B64` (у Caddy это `{http.request.tls.client.certificate_der_base64}`) или URL-encoded PEM (`ClientCertFormat: certgate.CertFormatURLPEM`, у nginx `$ssl_client_escaped_cert`). Плюс маркерный заголовок `X-Certgate-Auth: mtls` - без него заголовку с сертификатом не верим, так что на публичных роутах в тот же бэкенд сноси оба заголовка.
 
 ```go
 auth, _ := certgate.New(certgate.Config{
@@ -91,40 +91,44 @@ auth, _ := certgate.New(certgate.Config{
 })
 ```
 
-Заголовку с сертификатом верим только при маркерном заголовке — см. выше. Для nginx: `ClientCertFormat: certgate.CertFormatURLPEM`.
+Заголовку с сертификатом верим только при маркерном заголовке - см. выше. Для nginx: `ClientCertFormat: certgate.CertFormatURLPEM`.
 
 ## Поддерживаемые токены
 
-Библиотеке всё равно, какой у человека токен — она работает с X.509 сертификатом, который присылает браузер. По всей линейке JaCarta:
+Библиотеке всё равно, какой у человека токен - она работает с X.509 сертификатом, который присылает браузер. По всей линейке JaCarta:
 
 - **JaCarta PKI, PKI/BIO, PKI/WebPass, PKI/Flash, PRO, LT, WebPass, U2F, SF, SF/ГОСТ, NFC**
 - **JaCarta-2 ГОСТ, JaCarta-2 PKI/ГОСТ, JaCarta-2 SE, JaCarta-2 PKI/BIO/ГОСТ, JaCarta-2 SF, JaCarta-2 PRO/ГОСТ, JaCarta-2 ГОСТ NFC**
 - **JaCarta-3 PKI, JaCarta-3 PKI/ГОСТ, JaCarta-3 ГОСТ, JaCarta-3 SE, JaCarta-3 NFC**
 - **JaCarta SecurBIO / JaCarta PKI/SecurBIO** (USB с встроенным сканером отпечатка), **Aladdin LiveOffice**, **JaCarta Virtual Token**
 
-Биометрия (PKI/BIO, PKI/BIO/ГОСТ, SecurBIO) работает прозрачно: отпечаток или PIN разблокируют токен внутри устройства, и только потом сертификат появляется в браузере. В приложении ничего менять не надо — библиотека просто получает сертификат и проверяет его.
+Биометрия (PKI/BIO, PKI/BIO/ГОСТ, SecurBIO) работает прозрачно: отпечаток или PIN разблокируют токен внутри устройства, и только потом сертификат появляется в браузере. В приложении ничего менять не надо - библиотека просто получает сертификат и проверяет его.
 
-RSA и ECDSA сертификаты (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) проверяются полностью по CA-бандлу. ГОСТ 34.10-2012/2018 (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) стандартный `crypto/x509` в Go не умеет, поэтому для них проверяются срок действия и пин SHA-256 отпечатка.
+RSA и ECDSA сертификаты (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОСТ…) проверяются полностью по CA-бандлу. ГОСТ 34.10-2012/2018 (JaCarta-2 ГОСТ, JaCarta-3 ГОСТ…) стандартный `crypto/x509` в Go не умеет, поэтому для них проверяются срок действия и пин SHA-256 отпечатка. Бандлы с ГОСТ-корнями тоже разбираются, а `LoadCAFiles` склеивает несколько CA-файлов (например CA от OpenVPN + корпоративный CA).
 
-Работает в Chrome/Edge на Windows с JaCarta CSP или КриптоПро CSP, на Linux/macOS — через p11-kit/OpenSC (токены CCID, драйвер не нужен). Сертификату нужен EKU `clientAuth`.
+Работает в Chrome/Edge на Windows с JaCarta CSP или КриптоПро CSP, на Linux/macOS - через p11-kit/OpenSC (токены CCID, драйвер не нужен). Сертификату нужен EKU `clientAuth`.
+
+**Яндекс Браузер:** на Windows он, как Chrome/Edge, берёт сертификаты из хранилища Windows (Schannel), поэтому RSA/ECDSA сертификаты с JaCarta PKI, PKI/BIO, SecurBIO, PKI/ГОСТ и JaCarta-2/3 работают без доработок - нужен только JaCarta CSP или КриптоПро CSP. Если Яндекс Браузер подписывает handshake ГОСТ-шифрами (КриптоПро GOST TLS), `crypto/tls` в Go так не умеет: терминируй mTLS на nginx с ГОСТ (или прокси КриптоПро) и передавай сертификат в certgate заголовком с `CertFormatURLPEM`. Тогда ГОСТ-лист проверяется по отпечатку и срокам. На Linux/macOS Яндекс Браузер ходит через p11-kit/OpenSC, как Chromium.
+
+Для входа важен только X.509 PKI-апплет: на токене может быть несколько сертификатов, браузер даёт выбрать нужный, certgate проверяет выбранный лист. Модели только с OTP/WebPass или U2F подойдут, если на них есть PKI-сертификат.
 
 ## OpenVPN и корпоративный VPN
 
-Если в компании уже выдают JaCarta под OpenVPN, тот же сертификат подходит и для входа на сайт — токен перенастраивать не надо. Либо добавь CA от OpenVPN (например `ca.crt`) в бандл и отпечаток листа юзера в `Allowed`, либо используй тот же корпоративный CA. Несколько корней/промежуточных в одном PEM — норм. Если у OpenVPN-сертификата нет EKU, Go считает его валидным для `clientAuth`; если EKU есть, там должен быть `clientAuth`.
+Если в компании уже выдают JaCarta под OpenVPN, тот же сертификат подходит и для входа на сайт - токен перенастраивать не надо. Либо добавь CA от OpenVPN (например `ca.crt`) в бандл и отпечаток листа юзера в `Allowed`, либо используй тот же корпоративный CA. Несколько корней/промежуточных в одном PEM - норм. Если у OpenVPN-сертификата нет EKU, Go считает его валидным для `clientAuth`; если EKU есть, там должен быть `clientAuth`.
 
-Нюанс: OpenVPN с ГОСТ-ключами (КриптоПро/OpenSSL GOST engine) даёт ГОСТ-сертификаты — см. выше. RSA/ECDSA сертификаты OpenVPN проверяются как обычно. CN сертификата доступен в `Session.CommonName` — удобно для привязки к логину.
+Нюанс: OpenVPN с ГОСТ-ключами (КриптоПро/OpenSSL GOST engine) даёт ГОСТ-сертификаты - см. выше. RSA/ECDSA сертификаты OpenVPN проверяются как обычно. CN сертификата доступен в `Session.CommonName` - удобно для привязки к логину.
 
 ## Безопасность
 
 - Кука сессии подписана HMAC-SHA256, `HttpOnly`, `Secure`, `SameSite=Lax`; живёт ≤ 12ч и никогда дольше сертификата.
-- Убрал отпечаток из `Allowed` — его сессии сразу мертвы; сменил `SessionSecret` — мертвы все.
+- Убрал отпечаток из `Allowed` - его сессии сразу мертвы; сменил `SessionSecret` - мертвы все.
 - Логаут без состояния (просто чистит куку): украденная копия куки жива до истечения, так что TTL лучше короче или меняй секрет.
 - CSRF-токен привязан к ID сессии через HMAC и сравнивается за константное время; нужен в `CSRF()` и на логауте.
 - `next` проверяется: только локальные пути, open redirect исключён.
-- Лимит попыток входа с IP включён по умолчанию; `ClientIPFromHeaders` — только с заголовками, которые перезаписывает твой прокси.
+- Лимит попыток входа с IP включён по умолчанию; `ClientIPFromHeaders` - только с заголовками, которые перезаписывает твой прокси.
 - Заголовку с сертификатом от прокси верим только вместе с маркерным заголовком; размер заголовка и куки ограничен.
 - Детали ошибок остаются в `Failure.Err` и аудите, клиенту не уходят.
-- `SecureHeaders()` — необязательная Gin-мидлварь с `no-store`, `nosniff`, `DENY`, `no-referrer`.
+- `SecureHeaders()` - необязательная Gin-мидлварь с `no-store`, `nosniff`, `DENY`, `no-referrer`.
 
 Нашёл уязвимость? См. [SECURITY.md](SECURITY.md).
 
@@ -132,9 +136,9 @@ RSA и ECDSA сертификаты (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОС
 
 | Поле | Дефолт | |
 |---|---|---|
-| `CA` | — | доверенные CA (обязательно) |
-| `Allowed` | — | белый список SHA-256 листьев (обязательно) |
-| `SessionSecret` | — | ключ HMAC, ≥ 32 байт (обязательно) |
+| `CA` | - | доверенные CA (обязательно) |
+| `Allowed` | - | белый список SHA-256 листьев (обязательно) |
+| `SessionSecret` | - | ключ HMAC, ≥ 32 байт (обязательно) |
 | `SessionTTL` | 12ч | время жизни сессии |
 | `CookieName` | `certgate_session` | |
 | `CookieDomain` | только хост | например `example.com` |
@@ -147,11 +151,11 @@ RSA и ECDSA сертификаты (JaCarta PKI, PKI/ГОСТ, SE, 3 PKI/ГОС
 | `MarkerHeader` / `MarkerValue` | `X-Certgate-Auth` / `mtls` | маркер доверия от прокси |
 | `ClientCertHeader` | `X-Client-Cert-Der-B64` | |
 | `ClientCertFormat` | `base64-der` | или `url-pem` |
-| `RateLimit` / `RateLimitWindow` | 30 / 1м | минус — выключить |
+| `RateLimit` / `RateLimitWindow` | 30 / 1м | минус - выключить |
 | `ClientIP` | `RemoteAddr` | |
 | `FailureHandler` | JSON | |
 | `SuccessHandler` | `303` на `next` | |
-| `OnEvent` | — | аудит |
+| `OnEvent` | - | аудит |
 
 ## Лицензия
 
